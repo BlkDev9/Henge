@@ -6,6 +6,109 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A pinned code tier for the kernel and the shared cache, and page-unit translation with direct in-page links
+- **Pinned tier** (`HV_PIN_MB`, `host/jit_region.c`, `core/translate.c`, `core/dispatch.c`): the JIT region is split
+  into the ring (the front, `hv_jit_ring_words`) and a never-evicted tail (`hv_jit_pin_words`, reserved by
+  `hv_jit_reserve_pin`). The kernel's high-VA EL1 text and the dyld shared cache's read-only mapping (an anchored
+  run whose first page carries `dyld_v1`, `core/anchor.c` `hv_anchor_pinned`) are placed there by
+  `hv_translate_block_pins` and get their own per-thread chunk and trampoline; a pinned block is never taken back by
+  the ring's segment eviction (its segment is `HV_JIT_PIN_SEG` = 64, the arrays are sized `HV_JIT_SEG_SLOTS`), and a
+  pinned block's exit refuses a direct chain into ring code (`chain()` keeps the slot but does not patch the B;
+  `hv_translate_place` skips early chaining) because the ring segment taken back would leave that B over rewritten
+  code. `hv_jit_reset` (a full flush) clears both tiers; `hv_jit_extent` reports whichever is longer. The app's
+  Engine settings gain a Pinned code tier choice (Off / 128 / 256 / 512 MB, default 256 MB); the core default is
+  no tier unless `HV_PIN_MB` asks, so tests see the whole ring.
+- **Page units** (`HV_UNIT`, `core/translate.c` `hv_translate_unit_try`, `core/dispatch.c` lookup): when a page
+  first becomes code, the page's other plausible block starts (page start, every in-page branch target, the word
+  after every call and indirect branch, plus the block that brought the CPU there) are translated in one pass --
+  replayed from the plan cache when one is there, emitted otherwise -- placed and published one by one
+  (`HV_MAKER_UNIT`). A same-page exit whose target is one of the unit's starts is emitted as a direct unit link:
+  `put_branch_exit` writes the slot marker `HV_TC_SITE_UNIT` in the site record and a plain `B` at the site word
+  with a cold `put_exit_to(target)` fallback (so the emitted words are correct before the link is made, and a plan
+  replayed outside a unit runs through the fallback). After the pass the unit's linker patches every link to its
+  target block in the same tier with one instruction-cache pass; a link whose target was not placed or is out of
+  B's range keeps the fallback. The pass runs once per page generation, flags and JIT generation (`HvRam.unit`, 8
+  bytes a guest page while the knob is on); it is skipped for `m->trace` and `log >= 2`. A unit plan's site
+  carries `HV_TC_SITE_UNIT` in the file (translation-cache format version 25, `henge-trans-25`, spill version
+  unchanged), and `hv_translate_replay` skips those sites' slot allocation; `use_plan` validates their word is a B
+  without the stub/cond checks. `HV_UNIT` defaults on in the app's Engine settings (a Translation switch) and off
+  in the core build unless set.
+- Verification: `make build/test_jit` on the build Mac, and `./build/test_jit` passes (new `test_pinned_tier`: a
+  kernel EL1 high-VA block placed in the pinned tier, the ring/pin split and reset; new `test_unit_page`: copied
+  page-aligned programs run with `HV_UNIT` on, page units built with links patched, cache recording and a replay
+  round after a flush, results matching native). The other engine suites (`test_mmu` 445 checks, `test_exc` 110,
+  `test_workload` 16, `test_boot27` 39, `test_trans_cache`, `test_jit_region`, `test_classify`, `test_operands`)
+  pass. Not booted in a guest yet; the next log's `unit passes`/`pinned` counters and the warm boot's translation
+  counts are the measurement.
+- Not yet done: the ring's segment eviction still leaves the pinned tier's `seg_slots[64]` entries until a full
+  flush (they are never drained, which is fine while the tier is finite), and a pinned block's exits into ring
+  code go through the stub while their slot stays tagged until the ring segment is taken back.
+
+### Code-page store writes answer in the block (the code-page store island)
+- The 2026-12-27 log's warm boots (`/scratchpad/henge.log`, the 512 MB ring build) put the biggest
+  slow-memory cause at **code-page writes**: `slow mem causes: code-page write 122K/s` against
+  `tlb miss 37K/s`, `page end 15K/s`, `mmio 2K/s` — each a plain store into a page carrying
+  translated code whose write HV_SMC_FINE keeps (`writes to code pages/s: kept 15-148K/s`, the drop
+  at 0.1-1%). The `kept_code_store` fast path (`5b4f413`) stopped the walk and the generic write,
+  but every such store still left the block: a tag miss to the OOL stub, the refill fast-fail, the
+  full helper entry (12 registers saved and restored twice) and `hv_mem_emulate`'s decode — around
+  a hundred and fifty instructions per store on a page a JIT writes constantly.
+- **The island** (`HV_SMC_ISLAND`, `emit_smc_island` in `core/translate.c`): the SMC check
+  `hv_code_written` makes before and after a kept write now runs inline. hv_tlb_refill's sentinel
+  fast-fail already contains the whole protocol in C; the island lifts it into the cold part of the
+  block as the OOL target of a plain store's failed write-tag check: the entry's tag is compared
+  with `HV_TLB_WRITE_CODE`, the page's word pair is read with `LDAR` (acquire, as hv_code_written's
+  SEQ_CST loads), the write's 256-byte part is tested folded — `(mask >> g0) & (1 | 2*(the write
+  ends in the next part))` — no translation may be under way (`xlat`), then the store runs in the
+  block and the pair is read again: bits appeared, or a translation started under the store, and
+  the block falls through to the refill stub, which drops the page as the helper did. The host
+  NZCV register is the guest's, so the island saves it to the HvCpu's nzcv slot on entry and
+  restores it on every way out (kept, or the stub's fallback). It needs no new TLB field: the SMC
+  word pair `{mask, xlating}` is one `HvPageSmc` per page (`HvRam.smc`, replacing `code_mask` and
+  `xlating`), and each TLB slot names its page's pair in `pc_state->tlb_smc` (set beside the
+  sentinel by `tlb_fill`, `protect_write_tag` and the stash restore, the tag stored with release
+  after the pair, so a block that accepts the tag cannot read a stale pair). The island covers
+  direct single and pair stores whose base the hot check still holds (offset and stolen-base
+  stores keep the helper path; tentative coverage, the log will say what share it is).
+- The island's kept stores count in the stats line's "kept" through `HvCpu.smc_kept_block`
+  (summed into `smc_kept` by `hv_stats_total`, kept across `hv_cpu_reset` so a reset never bends a
+  delta).
+- Verification: `tests/test_boot27.c` gains `boot27_island_writes` (a loop of direct stores into a
+  code page through the changed keeper): 50,000 stores went from 50,000 MEM helpers and
+  1.55 ms to **0 helpers, 0.3 ms**, with the page kept; a write whose part is noted as code still
+  falls back to the helper and drops the page. The full engine suite passes (including
+  `test_exc`'s `smc_far`, kept writes counted through `hv_stats_total` with the island's share),
+  and `make ios-sim-lib IOS_STUBS=1` is clean. Not booted in a guest.
+
+### The Face ID password types more deliberately, after the login screen settles, and cannot leave a key held
+
+- `Keys.typePrecisely` (`ios/Henge/Input.swift`) holds each key a little longer (45 ms, with
+  25 ms around Shift) and leaves a longer gap before the next (80 ms), so a loaded guest
+  sees every press and release as its own report, and a key or Shift still down when the
+  typing stops early (cancelled or the engine never took it) is released rather than left
+  down in the Mac's keyboard state.
+- At the login screen, `typePasswordAfterSheet` waits for the Mac's picture to stop filling
+  in (`settleLoginPicture` in `ios/Henge/SessionView.swift`, three alike 100 ms lit-share
+  samples, bounded at 2.5 s) before the settle and the typing, so keys are not sent into a
+  login window still appearing after an Instant Resume pause; the settle for other prompts
+  and immediately after the Face ID sheet is 650 ms. Not reproduced in a guest: the next
+  login says whether the rare dropped character is gone.
+
+### The machine settings' Unlock card is Biometrics, with a Save button for the password
+- The card's heading was "Unlock"; it is "Biometrics" now (the toggle and its behaviour are
+  unchanged). The password field keeps its Done-to-save, but a "Save Password" button now
+  stands under the dots, storing what is typed in the device's Keychain (`GuestPassword.save`)
+  without resting on the keyboard's Done alone, and the empty-field note tells the reader to
+  tap it (MacSettingsView.swift).
+
+### The iPhone bottom edge's dissolve stops at the pill's top
+- The `bottomEdge` gradient was bottom-anchored to the whole stack, so its band ran over
+  the pill's place on iPhone — the iPad edge stands beside its pill in the layout, but
+  this one is a bottom overlay and read no safe area. The gradient's lowest edge is now
+  lifted onto the pill's measured top (`pillTopY`, read at the pill itself in the window's
+  space against the overlay's own bottom), so the dissolve runs above the pill and stops
+  where the pill begins — by position, not by layering (HengeApp.swift).
+
 ### The iPhone tab pill bar hugs its items instead of spanning the window
 - Each iPhone pill label took `.frame(maxWidth: .infinity)`, so the three stretched into
   equal thirds and the bar ran nearly the window's width. The pills now hug their labels,

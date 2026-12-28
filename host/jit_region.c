@@ -148,8 +148,24 @@ void hv_jit_finish_branch(HvJitRegion *region, uint32_t *word) {
     __asm__ volatile("dsb ish\n\tic ivau, %0" ::"r"((uintptr_t)word & ~(uintptr_t)63) : "memory");
 }
 
-static size_t region_cap(const HvJitRegion *region) {
+/* Words the usable region holds: the limit when one is set (HV_JIT_CAP), else the whole region. */
+static size_t usable_cap(const HvJitRegion *region) {
     return region->limit && region->limit < region->capacity ? region->limit : region->capacity;
+}
+
+size_t hv_jit_pin_words(const HvJitRegion *region) {
+    size_t cap = usable_cap(region);
+    return region->pin_words < cap ? region->pin_words : cap;
+}
+
+size_t hv_jit_ring_words(const HvJitRegion *region) {
+    size_t cap = usable_cap(region);
+    size_t pin = hv_jit_pin_words(region);
+    return cap > pin ? cap - pin : 0;
+}
+
+static size_t region_cap(const HvJitRegion *region) {
+    return hv_jit_ring_words(region);
 }
 
 /* Any thread: an even number of words (blocks stay 8-byte aligned), taken atomically. */
@@ -188,8 +204,22 @@ uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words) {
     return region->base + (size_t)phys * seg + (to % seg);
 }
 
+uint32_t *hv_jit_reserve_pin(HvJitRegion *region, size_t words) {
+    if (!region || !region->base || !region->pin_words) return NULL;
+    words = (words + 1) & ~(size_t)1;
+    size_t cap = hv_jit_pin_words(region);
+    if (words > cap) return NULL;
+    size_t at = __atomic_load_n(&region->pin_used, __ATOMIC_RELAXED);
+    for (;;) {
+        if (at + words > cap) return NULL;
+        if (__atomic_compare_exchange_n(&region->pin_used, &at, at + words, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return region->base + hv_jit_ring_words(region) + at;
+    }
+}
+
 void hv_jit_reset(HvJitRegion *region) {
     region->used = 0;
+    region->pin_used = 0;
     region->wrapped = 0;
     region->too_big = 0;
     region->end = (size_t)region->seg_words * region->nseg;
@@ -277,7 +307,9 @@ void hv_jit_evict_done(HvJitRegion *region) {
 }
 
 size_t hv_jit_extent(const HvJitRegion *region) {
-    if (region->wrapped) return (size_t)region->seg_words * region->nseg;
-    size_t used = region->used, cap = region_cap(region);
-    return used < cap ? used : cap;
+    size_t ring = region->wrapped ? (size_t)region->seg_words * region->nseg : region->used;
+    size_t cap = region_cap(region);
+    if (ring > cap) ring = cap;
+    size_t pinv = hv_jit_ring_words(region) + __atomic_load_n(&region->pin_used, __ATOMIC_RELAXED);
+    return ring > pinv ? ring : pinv;
 }

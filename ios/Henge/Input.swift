@@ -263,23 +263,45 @@ enum Keys {
     /// keyboard's queue (`henge_vm_key_pending`) before the hold and gap are timed:
     /// a busy login screen no longer lets a press and its release pile up as one
     /// burst the guest can miss, and a character the engine never takes ends the
-    /// typing instead of being skipped.
+    /// typing instead of being skipped. The holds and gaps are a little longer than
+    /// a human's quickest tap so a loaded guest still sees every press and release
+    /// as its own report, and a key already down is let go before the typing stops.
     @MainActor static func typePrecisely(_ text: String) async {
+        var keyDown: UInt16?
+        var shiftDown = false
         for c in text {
-            if Task.isCancelled { return }
+            if Task.isCancelled { break }
             guard let stroke = typingStroke(c) else { continue }
             if stroke.shifted {
-                guard await pressPrecisely(shift, down: true) else { return }
-                try? await Task.sleep(nanoseconds: 20_000_000)
+                guard await pressPrecisely(shift, down: true) else { break }
+                shiftDown = true
+                try? await Task.sleep(nanoseconds: 25_000_000)
             }
-            guard await pressPrecisely(stroke.code, down: true) else { return }
-            try? await Task.sleep(nanoseconds: 30_000_000)
-            guard await pressPrecisely(stroke.code, down: false) else { return }
+            guard await pressPrecisely(stroke.code, down: true) else { break }
+            keyDown = stroke.code
+            try? await Task.sleep(nanoseconds: 45_000_000)
+            guard await pressPrecisely(stroke.code, down: false) else { break }
+            keyDown = nil
             if stroke.shifted {
-                try? await Task.sleep(nanoseconds: 20_000_000)
-                guard await pressPrecisely(shift, down: false) else { return }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+                guard await pressPrecisely(shift, down: false) else { break }
+                shiftDown = false
             }
-            try? await Task.sleep(nanoseconds: 55_000_000)
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
+        if let keyDown { await releasePrecisely(keyDown) }
+        if shiftDown { await releasePrecisely(shift) }
+    }
+
+    /// A key's release on the way out of `typePrecisely` (cancelled, or the engine
+    /// never took a press), queued once so the Mac is not left holding it down.
+    @MainActor private static func releasePrecisely(_ code: UInt16) async {
+        if henge_vm_key_precise(code, 0) != 0 {
+            var waited = 0
+            while henge_vm_key_pending() > 0, waited < 200, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000)
+                waited += 2
+            }
         }
     }
 

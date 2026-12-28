@@ -71,6 +71,11 @@ typedef struct {
     uint8_t reload;     /* loads and stores: register + 1 whose load from the HvCpu the hot part left out (0: none) */
     uint32_t reload_slot; /* its HvCpu offset: the refill's way back loads it before running the access again */
     uint32_t ask;       /* exits: the hoisted check's B to it, + 1, in the cold part (0: none; see put_hoisted_check) */
+    /* HV_SMC_ISLAND (stores): the code-page store island's own store instruction, with the island's
+       registers baked in (0: none), and which of its value registers to load from the HvCpu first. */
+    uint32_t island;
+    uint8_t vreg, vreg2;    /* the island's value registers */
+    uint32_t vslot, vslot2; /* their HvCpu slots, + 1 (0: the register holds the value already) */
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
@@ -132,6 +137,9 @@ typedef struct {
     uint32_t place_seg;
     uint32_t pool_at;    /* where the literal pool is, in the cold part */
     uint32_t flags;
+    int place_pinned;    /* the last placement went to the pinned tier */
+    int unit;            /* emitting for a page unit (HV_UNIT): same-page exits whose target is one of the unit's starts are direct links */
+    const uint8_t *unit_map; /* the unit page's block-start map: bit i set for the instruction i of the 16 KB page */
     int slow_mem;
     uint64_t page;       /* guest VA of the 16 KB page the block is in */
     int no_ijc;          /* indirect branches always go to the dispatcher (breakpoints, tests' stop PC) */
@@ -162,6 +170,21 @@ typedef struct {
 
 static __thread Emit E; /* each CPU translates on its own thread, outside the translation lock */
 
+/* HV_UNIT: the page unit being translated on this thread (its 512-byte block-start map, or NULL), and the
+   links its blocks' placements made, patched once every block of the unit has been placed (hv_translate_unit_links). */
+static __thread const uint8_t *unit_map_tls;
+#define UNIT_MAX_LINKS 4096u
+static __thread struct { uint32_t *word; uint64_t target; } unit_links[UNIT_MAX_LINKS];
+static __thread uint32_t n_unit_links;
+
+void hv_translate_unit_context(const uint8_t *map) { unit_map_tls = map; }
+static uint32_t hv_translate_unit_links(void) { return n_unit_links; }
+static void hv_translate_unit_link_get(uint32_t i, uint32_t **word, uint64_t *target) {
+    if (i < n_unit_links) { *word = unit_links[i].word; *target = unit_links[i].target; }
+    else { *word = NULL; *target = 0; }
+}
+static void hv_translate_unit_links_clear(void) { n_unit_links = 0; }
+
 /* ---- encodings ---- */
 
 #define STR_X(t, n, off) (0xf9000000u | ((uint32_t)(off) / 8) << 10 | (n) << 5 | (t))
@@ -179,6 +202,20 @@ static __thread Emit E; /* each CPU translates on its own thread, outside the tr
 #define ADD_LSL(d, n, m, sh) (0x8b000000u | (m) << 16 | (sh) << 10 | (n) << 5 | (d))
 #define SUB_X(d, n, m) (0xcb000000u | (m) << 16 | (n) << 5 | (d))
 #define ADD_EXT(d, n, m, opt, sh) (0x8b200000u | (m) << 16 | (opt) << 13 | (sh) << 10 | (n) << 5 | (d))
+/* cmp xn, xm; ands xzr, xn, xm: the flag-setting subtract and AND to XZR. */
+#define CMP_X(n, m) (0xeb000000u | (m) << 16 | (n) << 5 | 31)
+#define ANDS_XZR(n, m) (0xea000000u | (m) << 16 | (n) << 5 | 31)
+/* lsr by a register (the folded SMC mask test: the mask shifted by g0). */
+#define LSRV_X(d, n, m) (0x9ac02400u | (m) << 16 | (n) << 5 | (d))
+/* b.ne; tbnz xt, #bit (bit < 32 reads the register's low half, which is what an in-page offset needs). */
+#define BNE_X(off) (0x54000001u | (uint32_t)((off) & 0x7ffff) << 5)
+#define TBNZ_X(t, bit, off) (0x37000000u | (uint32_t)((bit) & 31) << 19 | (uint32_t)((off) & 0x3fff) << 5 | (t))
+/* mrs/msr nzcv: the island's CMP/ANDS set the host flags, which are the guest's, so it saves them
+   in the HvCpu's nzcv slot on entry and restores them before it leaves, either way. */
+#define MRS_NZCV(t) (0xd53b4200u | (t))
+#define MSR_NZCV(t) (0xd51b4200u | (t))
+/* ldar xt, [xn]: the island's SMC pair loads, acquire as hv_code_written's SEQ_CST loads. */
+#define LDAR_X(t, n) (0xc8dffc00u | (n) << 5 | (t))
 
 static void put(Emit *e, uint32_t w);
 
@@ -202,6 +239,21 @@ static uint32_t put_tlb_slot(Emit *e, int T, int va, int table) {
 }
 #define CBNZ_X(t) (0xb5000000u | (t))
 #define CBZ_X(t) (0xb4000000u | (t))
+
+/* T = &pc_state->tlb_smc[hv_tlb_code(slot, table)] for the page of the address in register va,
+   with the array's base in register base. Same layout split as put_tlb_slot. */
+static void put_smc_slot(Emit *e, int T, int base, int va, int table) {
+    put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
+    if (hv_tlb_tmajor) {
+        put(e, ADD_LSL(T, 31, T, 3)); /* slot * 8 */
+        put(e, ADD_LSL(T, base, T, 0));
+        put(e, 0x91400000u | (uint32_t)(table * 0x80000) >> 12 << 10 | (uint32_t)T << 5 | (uint32_t)T); /* add T, T, #table*0x80000, lsl #12 */
+    } else {
+        put(e, ADD_LSL(T, 31, T, 5)); /* slot * 32 (hv_tlb_code's slot << 2 | table) */
+        put(e, ADD_LSL(T, base, T, 0));
+        put(e, 0x91000000u | (uint32_t)(table * 8) << 10 | (uint32_t)T << 5 | (uint32_t)T);
+    }
+}
 
 static void patch_branch(uint32_t *w, int64_t off);
 
@@ -589,6 +641,8 @@ static uint32_t slot_take(HvMachine *m) {
     return ~0u;
 }
 
+static void put_exit_to(Emit *e, uint64_t va); /* to the dispatcher at va, guest x0/x1 kept (defined below) */
+
 static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     /* plain 2: the exit of a conditional branch whose hot part hoisted the exit_req test (put_hoisted_check).
        The hoisted test is skipped only on the *hot* side; the same slow code is what the hoisted check's asked
@@ -602,6 +656,42 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     uint32_t slot_index = ~0u;
     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
     uint64_t xa = same_page ? 0 : cross_addend(e->m, e->flags, target);
+    /* A page unit (HV_UNIT): a same-page exit whose target is one of the unit's block starts is a unit link --
+       a direct B patched once the unit's blocks are placed, with a cold fallback that exits at the target (the
+       code the emitted words carry, so a plan replayed outside a unit still runs). No slot, no stub. */
+    int unit_link = 0;
+    if (e->unit && same_page && e->unit_map && fits48(target) && e->nsite < MAX_OOL &&
+        target != e->m->stop_pc && target != e->m->stop_pc2) {
+        uint32_t oi = (uint32_t)((target & ((1ull << HV_TLB_PAGE_BITS) - 1)) >> 2);
+        unit_link = (e->unit_map[oi >> 3] >> (oi & 7)) & 1;
+    }
+    if (unit_link) {
+        uint32_t to_exit = ~0u;
+        if (check) {
+            put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
+            to_exit = e->n;
+            put(e, 0x35000000u | 15);                                         /* cbnz w15, slow */
+        }
+        uint32_t site_at = e->n;
+        put(e, B_OP); /* the link word: placement's linker patches it to the target block; until then it goes to the fallback */
+        int was_cold = e->in_cold;
+        if (!was_cold) cold_on(e);
+        link_here(e, site_at, was_cold);
+        if (check) link_here(e, to_exit, was_cold);
+        put_exit_to(e, target); /* the fallback: leave the dispatcher at the target (also the exit_req path) */
+        if (!was_cold) cold_off(e);
+        if (e->nsite < MAX_OOL) {
+            HvTransCacheSite *s = &e->site[e->nsite++];
+            memset(s, 0, sizeof *s);
+            s->slot = HV_TC_SITE_UNIT;
+            s->flags = (uint8_t)e->flags;
+            s->target = target;
+            s->at = (uint16_t)site_at;
+            s->cold = (uint8_t)(was_cold && !e->flat);
+            e->site_direct = 0;
+        }
+        return;
+    }
     /* Only an exit the block keeps a site for (nsite) gets a slot: placing records where its code is, which is how
        an eviction knows the slot is free again once that code is gone. */
     if ((same_page || xa) && e->nsite < MAX_OOL && fits48(target)) slot_index = slot_take(e->m); /* else out of slots until an eviction or flush, or not a canonical-48 VA (slot_target keeps 48 bits): no chaining */
@@ -1032,7 +1122,7 @@ static void put_return(Emit *e) {
    target block, one taken branch an iteration (as forward ones are) where the exit's own test made it two. bare:
    the branch instruction with no offset, x15 free. */
 static int hoist_check(Emit *e, uint64_t target, uint64_t pc) {
-    return hv_knob[HV_K_HOIST] && target <= pc && !check_exits_always() && !e->no_ijc;
+    return hv_knob[HV_K_HOIST] && target <= pc && !check_exits_always() && !e->no_ijc && !e->unit;
 }
 
 static void put_exit_to(Emit *e, uint64_t va) { /* to the dispatcher at va, guest x0/x1 kept */
@@ -1051,6 +1141,7 @@ static void put_exit_to(Emit *e, uint64_t va) { /* to the dispatcher at va, gues
    of two exits written out again -- 3 words where 11 words and 4 of pool stood. cont: the block goes on past the
    branch (superblocks), so nothing else leaves at pc + 4 and the exit to the dispatcher is written here. */
 static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t pc, int cont) {
+    (void)target;
     put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
     uint32_t to_req = e->n;
     put(e, 0x35000000u | 15);                                         /* cbnz w15, asked (below) */
@@ -1474,6 +1565,33 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         break;
     }
     put(e, out);
+
+    /* HV_SMC_ISLAND: a plain store into a code page whose write the SMC check keeps (hv_code_written)
+       answers in the block, in the code-page store island (emit_smc_island), instead of leaving for
+       the helper every time. The island needs its own registers (x6, x7 and x15), so the address must
+       be one it need not rebuild: a direct store whose base the hot check still holds (an ordinary
+       register, no writeback). The store instruction is re-baked for the island's registers: a stolen
+       value loads from the HvCpu into x6 (x7 for a pair's second). */
+    if (op.store && slow != ~0u && !role && !e->slow_mem && !hv_knob[HV_K_TEST3] &&
+        hv_knob[HV_K_SMCISLAND] && hv_knob[HV_K_SMCFINE] > 0 &&
+        !e->m->watch_va && !e->m->watch_pa &&
+        (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_PAIR) && !op.vec && !op.align &&
+        op.mode == HV_ADDR_OFFSET && op.imm == 0 && !base_stolen) {
+        Ool *o = &e->ool[slow];
+        uint32_t isl = out;
+        if (op.kind == HV_MEM_SINGLE) {
+            if (rt_stolen) isl = (isl & ~0x1fu) | 6u;
+        } else {
+            isl = (isl & ~(0x1fu << 5)) | 15u << 5;  /* the island's base: x15, addr + addend */
+            if (rt_stolen) isl = (isl & ~0x1fu) | 6u;
+            if (rt2_stolen) isl = (isl & ~(0x1fu << 10)) | 7u << 10;
+        }
+        o->island = isl;
+        o->vreg = 6;
+        o->vslot = rt_stolen ? slot_of(op.rt) + 1 : 0;
+        o->vreg2 = 7;
+        o->vslot2 = op.kind == HV_MEM_PAIR && rt2_stolen ? slot_of(op.rt2) + 1 : 0;
+    }
 
     if (rmw) {
         if (rs_stolen && op.kind == HV_MEM_CAS) put(e, STR_X(rs, 28, slot_of(op.rs)));
@@ -2621,6 +2739,92 @@ static uint32_t link_site(Emit *e, uint32_t at) {
     return at;
 }
 
+/* The code-page store island (HV_SMC_ISLAND): the SMC check hv_code_written makes before and
+   after a kept write, executed in the block instead of in the helper. Entered from the hot part's
+   failed write tag check (the branch at o->at): the entry's tag is the code-page sentinel, and the
+   write lands inside the page, on no noted part, with no translation of the page under way. Then
+   the store runs here, the pair is read again (bits appeared, or a translation started: the helper
+   drops), and the block goes on at o->join. Every other way out falls through to the refill stub
+   that follows, which sorts the access out as it always did. The island leaves x6, x7 and x15
+   whatever it likes (guest x6, x7 and x15 live in the HvCpu, and A/T/U are this access's own
+   scratch: the join is after the hot part's unspill, which restores them).
+   The pair loads are LDAR, so a translator's xlating++ before the page's code was read is seen
+   here as hv_code_written sees it; the writer (protect_write_tag, tlb_fill) puts the pair in
+   place before the tag's release store, so an island that accepts the tag cannot read a stale
+   pair. The re-read after the store closes the race the before check opened: a translator that
+   counted itself after it either read the code after the store (its block is of the new code) or
+   is still counted here and takes the drop. Returns the failure branches in br[] (pointed at the
+   stub by the caller, which may emit the refill's way-back word between the two). */
+static int emit_smc_island(Emit *e, const Ool *o, uint32_t *br) {
+    int table = (o->rflags >> 1) & 3;
+    int pair = o->bytes == 16;
+    uint32_t tlb = put_tlb_slot(e, 7, o->addr, table); /* x7: the entry */
+    int nb = 0;
+    put(e, MRS_NZCV(15));
+    put(e, STR_X(15, 28, HV_CPU_NZCV));
+    put(e, LDR_X(15, 7, tlb + offsetof(HvTlbEntry, write_tag)));
+    put_lit_fixed(e, 6, HV_TLB_WRITE_CODE);
+    put(e, CMP_X(15, 6));
+    br[nb++] = e->n;
+    put(e, BNE_X(0));                                   /* not the sentinel: the ordinary miss */
+    /* x15 = &pc_state->tlb_smc[0], x6 = the page's word pair */
+    put(e, LDR_X(15, 28, HV_CPU_TLB_SMC_BASE));
+    put_smc_slot(e, 6, 15, o->addr, table);
+    put(e, LDR_X(6, 6, 0));
+    put(e, LDAR_X(15, 6));                              /* mask */
+    put_add_imm(e, 6, 6, 8);
+    put(e, LDAR_X(6, 6));                               /* translations under way */
+    br[nb++] = e->n;
+    put(e, CBNZ_X(6));
+    /* the folded part test: (mask >> g0) & (1 | 2 * (the write ends in the next 256 bytes)) */
+    put(e, UBFM_X(6, o->addr, 8, 13));                  /* g0 */
+    put(e, LSRV_X(15, 15, 6));                          /* mask >>= g0 */
+    put(e, UBFM_X(6, o->addr, 0, 13));                  /* the offset in the page */
+    put_add_imm(e, 6, 6, (int64_t)o->bytes - 1);
+    br[nb++] = e->n;
+    put(e, TBNZ_X(6, 14, 0));                           /* the write crosses into the next page */
+    put(e, UBFM_X(6, 6, 8, 8));                         /* the part the write ends in */
+    put(e, ADD_LSL(6, 31, 6, 1));
+    put_add_imm(e, 6, 6, 1);
+    put(e, ANDS_XZR(15, 6));
+    br[nb++] = e->n;
+    put(e, BNE_X(0));                                   /* the write lands on noted code */
+    /* the store, with the island's own registers */
+    put(e, LDR_X(15, 7, tlb + offsetof(HvTlbEntry, addend)));
+    if (o->vslot) put(e, LDR_X(o->vreg, 28, o->vslot - 1));
+    if (o->vslot2) put(e, LDR_X(o->vreg2, 28, o->vslot2 - 1));
+    if (pair) put(e, ADD_LSL(15, o->addr, 15, 0));      /* the pair's host address */
+    put(e, o->island);
+    /* the pair again: bits appeared, or a translation started under the store */
+    put(e, LDR_X(15, 28, HV_CPU_TLB_SMC_BASE));
+    put_smc_slot(e, 6, 15, o->addr, table);
+    put(e, LDR_X(6, 6, 0));
+    put(e, LDAR_X(15, 6));
+    put_add_imm(e, 6, 6, 8);
+    put(e, LDAR_X(6, 6));
+    put(e, UBFM_X(7, o->addr, 8, 13));                  /* g0 */
+    put(e, LSRV_X(15, 15, 7));
+    put(e, UBFM_X(7, o->addr, 0, 13));
+    put_add_imm(e, 7, 7, (int64_t)o->bytes - 1);
+    put(e, UBFM_X(7, 7, 8, 8));
+    put(e, ADD_LSL(7, 31, 7, 1));
+    put_add_imm(e, 7, 7, 1);
+    put(e, ANDS_XZR(15, 7));
+    br[nb++] = e->n;
+    put(e, BNE_X(0));
+    br[nb++] = e->n;
+    put(e, CBNZ_X(6));
+    /* kept: count it, the guest's flags back, then on with the block */
+    put(e, LDR_X(15, 28, HV_CPU_SMC_KEPT_BLOCK));
+    put_add_imm(e, 15, 15, 1);
+    put(e, STR_X(15, 28, HV_CPU_SMC_KEPT_BLOCK));
+    put(e, LDR_X(15, 28, HV_CPU_NZCV));
+    put(e, MSR_NZCV(15));
+    put(e, B_OP);
+    plink(e, e->n - 1, 1, o->join, 0);
+    return nb;                                          /* the caller points br[] at the stub's flag restore */
+}
+
 /* Written in the cold part; everything it branches back to is in the hot one. */
 static void emit_ool(Emit *e) {
     for (uint32_t i = 0; i < e->nool; i++) {
@@ -2637,14 +2841,33 @@ static void emit_ool(Emit *e) {
            the retry -- with the legacy inline tail kept for the rest. */
         uint32_t jdist = o->join >= o->retry ? o->join - o->retry : 64u;
         int shared = refill && !hv_knob[HV_K_TEST3] && o->reload == 0 && jdist < 64u &&
-                     e->npool + 2 <= MAX_LITS && e->nfix + 1 <= MAX_FIXES && e->nrel + 2 <= MAX_RELS;
+                     e->npool + 2 + (o->island ? 1u : 0u) <= MAX_LITS && e->nfix + 1 + (o->island ? 1u : 0u) <= MAX_FIXES &&
+                     e->nrel + 2 <= MAX_RELS;
+        uint32_t site_at;
+        uint32_t isl_fail[8];
+        int nisl = 0;
+        if (o->island) {
+            /* The code-page store island: the hot part's failed check comes here; its failures
+               fall through to the refill path below (shared stub, or the legacy one behind the
+               refill's way-back word). */
+            site_at = link_site(e, o->at);
+            nisl = emit_smc_island(e, o, isl_fail);
+        }
         if (!shared && refill && (!e->flat || o->reload)) { /* the refill's way back counts words, so a word near it to go on from */
             retry = e->n;
             if (o->reload) put(e, LDR_X(o->reload - 1, 28, o->reload_slot)); /* the base the hot part did not load */
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->retry, 0);
         }
-        uint32_t site_at = link_site(e, o->at);
+        if (o->island) {
+            uint32_t stub = e->n; /* the island's failures go to the stub, never to the way-back word */
+            for (int i = 0; i < nisl; i++) patch_branch(&e->w[isl_fail[i]], (int64_t)stub - isl_fail[i]);
+            /* The guest's flags back before the stub saves them for its helper. */
+            put(e, LDR_X(15, 28, HV_CPU_NZCV));
+            put(e, MSR_NZCV(15));
+        } else {
+            site_at = link_site(e, o->at);
+        }
         if (shared) {
             uint32_t desc = e->npool;
             e->pool[desc] = (o->pc & 0xffffffffffffull) | ((uint64_t)HV_OP_MEM << 48) |
@@ -2846,6 +3069,15 @@ static int hv_translate_emit_mode(HvMachine *m, HvBlock *b, const uint32_t *code
     return -1;
 }
 
+int hv_translate_block_pins(HvMachine *m, uint64_t va, uint32_t flags) {
+    if (!m->jit.pin_words) return 0;
+    if ((flags & HV_BLOCK_EL1) && ((va >> 55) & 1)) return 1; /* the kernel's high-VA text: never rewritten */
+    if (!(flags & HV_BLOCK_EL1) && hv_anchor_pinned(m, va)) return 1; /* the dyld shared cache's read-only run */
+    return 0;
+}
+
+int hv_translate_placed_pinned(void) { return E.place_pinned; }
+
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
     Emit *e = &E;
     e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = 0;
@@ -2869,6 +3101,9 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->copy_live = 0;
     e->ask_fall = e->ask_taken = e->exit_at = 0;
     e->exit_at_cold = 0;
+    e->place_pinned = 0;
+    e->unit = unit_map_tls != NULL;
+    e->unit_map = unit_map_tls;
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
@@ -3012,34 +3247,65 @@ static __thread struct {
     uint32_t *hot, *cold, *tramp;
     uint32_t seg, epoch;  /* the ring segment it is in, and that segment's epoch then (taken back since: gone) */
 } chunk;
+static __thread struct {
+    HvMachine *m;
+    uint64_t gen;
+    uint32_t *hot, *cold, *tramp;
+} chunk_pin;
 
-static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at) {
+/* Space for a block: the pinned tier when pin (HV_PIN_MB: the kernel and the shared cache never turn over), the
+   ring otherwise. Each has its own thread-local chunk with its chunk trampoline, so a pinned block's cold paths
+   and stubs stay with it for the session. */
+static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at, uint32_t **tramp_at, int pin) {
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
-    if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold ||
-        (m->jit.seg_words && m->jit.seg_epoch[chunk.seg] != chunk.epoch)) {
+    if (!pin) {
+        if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold ||
+            (m->jit.seg_words && m->jit.seg_epoch[chunk.seg] != chunk.epoch)) {
+            size_t want = JIT_CHUNK_WORDS;
+            if (want > m->jit.capacity) want = m->jit.capacity;
+            if (m->jit.seg_words && want > m->jit.seg_words) want = m->jit.seg_words;
+            if (want < CHUNK_TRAMP_WORDS + (size_t)hot + cold) want = (size_t)hot + cold + CHUNK_TRAMP_WORDS;
+            uint32_t *p = hv_jit_reserve(&m->jit, want);
+            if (!p) {
+                chunk.hot = NULL;
+                return -1;
+            }
+            chunk.m = m, chunk.gen = gen, chunk.hot = p + CHUNK_TRAMP_WORDS, chunk.cold = p + ((want + 1) & ~(size_t)1);
+            chunk.tramp = p;
+            hv_jit_write(&m->jit, p, chunk_tramp, sizeof chunk_tramp);
+            hv_jit_finish(&m->jit, p, CHUNK_TRAMP_WORDS);
+            if (m->jit.seg_words) {
+                chunk.seg = (uint32_t)((size_t)(p - m->jit.base) / m->jit.seg_words);
+                chunk.epoch = m->jit.seg_epoch[chunk.seg];
+            }
+        }
+        *hot_at = chunk.hot;
+        chunk.hot += hot;
+        chunk.cold -= cold;
+        *cold_at = chunk.cold;
+        if (tramp_at) *tramp_at = chunk.tramp;
+        return 0;
+    }
+    if (chunk_pin.m != m || chunk_pin.gen != gen || !chunk_pin.hot || (size_t)(chunk_pin.cold - chunk_pin.hot) < (size_t)hot + cold) {
         size_t want = JIT_CHUNK_WORDS;
-        if (want > m->jit.capacity) want = m->jit.capacity;
-        if (m->jit.seg_words && want > m->jit.seg_words) want = m->jit.seg_words;
+        if (want > hv_jit_pin_words(&m->jit)) want = hv_jit_pin_words(&m->jit);
+        if (want == 0) return -1;
         if (want < CHUNK_TRAMP_WORDS + (size_t)hot + cold) want = (size_t)hot + cold + CHUNK_TRAMP_WORDS;
-        uint32_t *p = hv_jit_reserve(&m->jit, want);
+        uint32_t *p = hv_jit_reserve_pin(&m->jit, want);
         if (!p) {
-            chunk.hot = NULL;
+            chunk_pin.hot = NULL;
             return -1;
         }
-        chunk.m = m, chunk.gen = gen, chunk.hot = p + CHUNK_TRAMP_WORDS, chunk.cold = p + ((want + 1) & ~(size_t)1);
-        chunk.tramp = p;
+        chunk_pin.m = m, chunk_pin.gen = gen, chunk_pin.hot = p + CHUNK_TRAMP_WORDS, chunk_pin.cold = p + ((want + 1) & ~(size_t)1);
+        chunk_pin.tramp = p;
         hv_jit_write(&m->jit, p, chunk_tramp, sizeof chunk_tramp);
         hv_jit_finish(&m->jit, p, CHUNK_TRAMP_WORDS);
-        if (m->jit.seg_words) {
-            chunk.seg = (uint32_t)((size_t)(p - m->jit.base) / m->jit.seg_words);
-            chunk.epoch = m->jit.seg_epoch[chunk.seg];
-        }
     }
-    *hot_at = chunk.hot;
-    chunk.hot += hot;
-    chunk.cold -= cold;
-    *cold_at = chunk.cold;
-    if (tramp_at) *tramp_at = chunk.tramp;
+    *hot_at = chunk_pin.hot;
+    chunk_pin.hot += hot;
+    chunk_pin.cold -= cold;
+    *cold_at = chunk_pin.cold;
+    if (tramp_at) *tramp_at = chunk_pin.tramp;
     return 0;
 }
 
@@ -3166,8 +3432,13 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     e->replaying = 0;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold, *tramp = NULL;
-    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp) != 0) return -1;
-    e->place_seg = m->jit.seg_words ? chunk.seg : 0u;
+    int pin = hv_translate_block_pins(m, b->va, b->flags) && !(b->maker & HV_MAKER_NOGROUP);
+    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, pin) != 0) {
+        if (!pin || chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, 0) != 0) return -1;
+        pin = 0;
+    }
+    e->place_pinned = pin;
+    e->place_seg = pin ? HV_JIT_PIN_SEG : (m->jit.seg_words ? chunk.seg : 0u);
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         uint8_t kind = e->rel[k].from_cold;
@@ -3201,6 +3472,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     const uint64_t block_page = b->va & ~page_mask;
     if (replayed) {
         for (uint32_t k = 0; k < e->nsite; k++) {
+            if (e->site[k].slot == HV_TC_SITE_UNIT) continue;
             uint64_t t = e->site[k].target;
             uint64_t xa = 0;
             if ((t & ~page_mask) != block_page) {
@@ -3227,6 +3499,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
        leads into the middle of a block. The same condition is what makes the exits below listable. */
     int page_current = b->ram && __atomic_load_n(&b->ram->page_gen[hv_block_pg(b)], __ATOMIC_SEQ_CST) == b->gen;
     for (uint32_t k = 0; k < e->nsite && !m->trace && page_current; k++) { /* tracing logs every block entry */
+        if (e->site[k].slot == HV_TC_SITE_UNIT) continue; /* a unit link: patched by the unit's linker */
         uint32_t slot = e->site[k].slot;
         uint64_t t = e->site[k].target;
         if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
@@ -3241,6 +3514,9 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
                stale for any other reason is exactly what must not be chained to. */
             if (tb && (tb->maker & 0x7fu) == (b->maker & 0x7fu) && tb->ram && __atomic_load_n(&tb->ram->page_gen[hv_block_pg(tb)], __ATOMIC_SEQ_CST) == tb->gen)
                 code = tb->code;
+            /* A pinned block's exit must not chain into a ring block: the ring segment taken back would leave
+               its B pointing into overwritten code (the pinned block itself is never evicted). */
+            if (code && e->place_pinned && hv_jit_seg_of(m, code) != HV_JIT_PIN_SEG) code = NULL;
         }
         if (!code) continue;
         m->slots[slot] = hv_slot_enc(m, code);
@@ -3261,6 +3537,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
        (use_plan moved it by the slide), so the thunk leaves with the right address for a replayed
        block too. */
     for (uint32_t k = 0; k < e->nsite; k++) {
+        if (e->site[k].slot == HV_TC_SITE_UNIT) continue;
         uint32_t idx = e->site[k].slot, stub = e->site[k].stub;
         int is_cold = e->site[k].stub_cold;
         uint32_t *part = is_cold ? e->cold : e->hot, *part_dst = is_cold ? cold : dst;
@@ -3280,6 +3557,15 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     hv_jit_finish2(&m->jit, dst, e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->ncold); /* one wait for both parts */
     b->code = dst;
     for (uint32_t k = 0; k < e->nsite; k++) {
+        if (e->site[k].slot == HV_TC_SITE_UNIT) {
+            /* A page unit's direct branch: remember its word and target for the unit's linker. */
+            if (unit_map_tls && n_unit_links < UNIT_MAX_LINKS) {
+                unit_links[n_unit_links].word = (e->site[k].cold ? cold : dst) + e->site[k].at;
+                unit_links[n_unit_links].target = e->site[k].target;
+                n_unit_links++;
+            }
+            continue;
+        }
         m->slot_site[e->site[k].slot] = hv_slot_enc(m, (e->site[k].cold ? cold : dst) + e->site[k].at);
         m->slot_stub[e->site[k].slot] = hv_slot_enc(m, (e->site[k].stub_cold ? cold : dst) + e->site[k].stub);
         m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? hv_slot_enc(m, dst + e->site[k].cond_at) : 0u;
@@ -3357,7 +3643,7 @@ void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, 
                        .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST) };
         /* The same guard a translation runs under: a write landing while the plan is being
            recorded drops the page's blocks and the plan's hash then refuses it. */
-        __atomic_add_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
         if (hv_trans_cache_find_key(c, nb.va, nb.pa, nb.flags, anchor, NULL) < 0 &&
             hv_translate_emit(m, &nb, w + i, avail) == 0) {
             /* Mark the key as seen once: the gate takes the plan now if the arena is below its
@@ -3366,16 +3652,185 @@ void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, 
             record_plan(m, &nb);
         }
         hv_translate_discard_slots(m);   /* the exits' slots go back: nothing was placed */
-        __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
     }
 }
 
+
+/* -- Page units (HV_UNIT). A user page's first translation translates the page's other plausible
+   block starts in one go -- the same starts hv_translate_precache_page records plans for: the page's
+   own start, every in-page branch target and the word after every call and indirect branch -- and
+   places them in the ring (or the pinned tier for the shared cache), each a plain translation whose
+   same-page exits to the unit's own starts are direct B links (put_branch_exit's unit_link, patched
+   here once every block has its address). The blocks are published together, so a return, an indirect
+   branch or another process's entry into the same code finds the translation already placed instead
+   of a page of cold misses; the slot arrays and the dispatcher's chaining are not needed for any edge
+   inside the unit (a link carries its exit_req check where a chained exit's stub would).
+   Runs on the translating CPU's thread after the first block was published, under the page's xlat
+   count (the caller's), so a write landing during the pass drops the page and the pass's blocks are
+   stale; nothing of it is published then. Returns 0 when the pass ran, -1 when skipped. */
+int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags, uint64_t gen, HvBlock *first) {
+    HvMachine *m = cpu->m;
+    if (!cpu || !m || !hv_knob[HV_K_UNIT] || !m->main_ram) return -1;
+    if (m->trace || m->log >= 2) return -1;
+    uint8_t map[(1u << (HV_TLB_PAGE_BITS - 2)) / 8];
+    memset(map, 0, sizeof map);
+    const uint32_t PAGE_INSNS = 1u << (HV_TLB_PAGE_BITS - 2);
+    uint32_t cands[64];
+    uint32_t ncands = 0;
+    cands[ncands++] = 0;
+    if (first) {
+        uint32_t fi = (uint32_t)((first->va - page_va) >> 2);
+        if (fi < PAGE_INSNS && ncands < 64) cands[ncands++] = fi; /* the block that brought us here: a unit start too */
+    }
+    HvRam *ram = hv_ram_lookup(m, page_pa);
+    if (!ram || !ram->unit || page_pa - ram->pa + (1ull << HV_TLB_PAGE_BITS) > ram->size) return -1;
+    uint64_t pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
+    uint64_t stamp = ((uint64_t)(gen & 0xffffffffu) << 32) | ((uint64_t)(flags & 0x3fu) << 24) |
+                     ((uint64_t)__atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST) & 0xffffffu) | 1ull;
+    if (__atomic_load_n(&ram->unit[pg], __ATOMIC_ACQUIRE) == stamp) return -1;
+    __atomic_store_n(&ram->unit[pg], stamp, __ATOMIC_RELEASE);
+    const uint32_t *w = (const uint32_t *)(ram->host + (page_pa - ram->pa));
+    if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) return -1;
+    for (uint32_t i = 0; i < PAGE_INSNS && ncands < 64; i++) {
+        uint32_t a = w[i];
+        uint32_t t = ~0u;
+        if ((a & 0x7c000000u) == 0x14000000u) {                      /* B / BL */
+            int64_t imm = ((int64_t)(a & 0x3ffffffu) << 38) >> 36;
+            int64_t to = (int64_t)i + (imm >> 2);
+            if (to >= 0 && to < (int64_t)PAGE_INSNS && (uint32_t)to != i && ncands < 64)
+                cands[ncands++] = (uint32_t)to;
+            t = i + 1;
+        } else if ((a & 0xff000010u) == 0x54000000u || (a & 0x7e000000u) == 0x34000000u) {
+            int64_t imm = ((int64_t)((a >> 5) & 0x7ffffu) << 45) >> 43;
+            int64_t to = (int64_t)i + (imm >> 2);
+            if (to >= 0 && to < (int64_t)PAGE_INSNS && (uint32_t)to != i && ncands < 63) cands[ncands++] = (uint32_t)to;
+        } else if ((a & 0x7e000000u) == 0x36000000u) {               /* TBZ / TBNZ */
+            int64_t imm = ((int64_t)((a >> 5) & 0x3fffu) << 50) >> 48;
+            int64_t to = (int64_t)i + (imm >> 2);
+            if (to >= 0 && to < (int64_t)PAGE_INSNS && (uint32_t)to != i && ncands < 64) cands[ncands++] = (uint32_t)to;
+        } else if ((a & 0xfffffc1fu) == 0xd61f0000u || (a & 0xfffffc1fu) == 0xd63f0000u ||
+                   (a & 0xfffffc1fu) == 0xd65f0000u) {               /* BR / BLR / RET */
+            t = i + 1;
+        }
+        if (t < PAGE_INSNS && ncands < 64) cands[ncands++] = t;
+    }
+    /* The map of starts: bit i set for every candidate. An exit whose target is not a start (a branch
+       into the middle of a block, or a target outside the candidates' cap) stays an ordinary exit. */
+    for (uint32_t k = 0; k < ncands; k++) map[cands[k] >> 3] |= (uint8_t)(1u << (cands[k] & 7));
+    enum { UNIT_MAX_BLOCKS = 64 };
+    HvBlock nb[UNIT_MAX_BLOCKS];
+    uint32_t nplaced = 0, npub = 0;
+    uint32_t maker = (uint32_t)((uint8_t)(cpu->index + 1) | HV_MAKER_UNIT);
+    n_unit_links = 0;
+    hv_translate_unit_context(map);
+    for (uint32_t k = 0; k < ncands; k++) {
+        uint32_t i = cands[k];
+        uint64_t va = page_va + 4ull * i;
+        if (va == m->stop_pc || va == m->stop_pc2) continue; /* the dispatcher stops there, never a block */
+        uint32_t avail = PAGE_INSNS - i;
+        /* A block already made for this start (the one that brought us here, or another CPU's) is kept:
+           only its missing starts are translated. */
+        uint32_t hh = hv_block_hash(va, page_pa + 4ull * i, flags);
+        int have = 0;
+        for (uint32_t q = 0; q < nplaced; q++)
+            if (nb[q].va == va) { have = 1; break; }
+        if (!have && hv_block_find(m, hh, va, page_pa + 4ull * i, flags, (uint32_t)gen)) have = 1;
+        if (have) continue;
+        memset(&nb[nplaced], 0, sizeof nb[nplaced]);
+        nb[nplaced].va = va;
+        nb[nplaced].pa = page_pa + 4ull * i;
+        nb[nplaced].flags = (uint16_t)flags;
+        nb[nplaced].gen = (uint32_t)gen;
+        nb[nplaced].ram = ram;
+        nb[nplaced].maker = (uint8_t)maker;
+        nb[nplaced].jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
+        int rp = hv_translate_replay(m, &nb[nplaced], w + i, avail);
+        if (rp < 0 || (rp > 0 && hv_translate_emit(m, &nb[nplaced], w + i, avail) != 0)) {
+            __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
+            hv_translate_discard_slots(m);
+            continue;
+        }
+        __atomic_or_fetch(&ram->smc[pg].mask, hv_code_bits(4ull * i, 4ull * (nb[nplaced].ninsns ? nb[nplaced].ninsns : 1)), __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) { hv_translate_discard_slots(m); break; }
+        if (hv_translate_place(m, &nb[nplaced]) != 0) { hv_translate_discard_slots(m); continue; }
+        uint32_t seg = hv_translate_placed_seg();
+        /* Publish this block at once (under the translation lock, as lookup does): its unit links all
+           point at cold fallbacks until the unit's linker runs, so a CPU that finds it early runs its
+           exits to the dispatcher correctly instead of a half-patched link. */
+        hv_tr_lock(m, HV_TR_PUBLISH);
+        if (m->flush_pending || __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) {
+            hv_translate_discard_slots(m);
+            hv_tr_unlock(m);
+            break;
+        }
+        if (!hv_block_find(m, hh, va, page_pa + 4ull * i, flags, (uint32_t)gen)) {
+            uint32_t tc = m->seg_chunk_tail[seg];
+            int room = !((tc == ~0u || m->chunk_len[tc] >= m->block_chunk) && m->free_chunk_head == ~0u);
+            if (room && hv_translate_commit_slots(m, NULL, pg) == 0) {
+                HvBlock *dstb = hv_alloc_block_in_seg(m, seg);
+                if (dstb) {
+                    *dstb = nb[nplaced];
+                    m->nblocks++;
+                    m->stats.translations++;
+                    dstb->next = m->hash[hh];
+                    if (dstb->next) dstb->next->hash_prev = (uint32_t)(dstb - m->blocks) + 1;
+                    __atomic_store_n(&m->hash[hh], dstb, __ATOMIC_RELEASE);
+                    npub++;
+                }
+            } else {
+                /* No room for the block record: its code stays where placement put it, unreferenced. */
+            }
+        } else {
+            hv_translate_commit_slots(m, NULL, pg);
+        }
+        hv_tr_unlock(m);
+        nplaced++;
+        if (nplaced >= UNIT_MAX_BLOCKS) break;
+    }
+    hv_translate_unit_context(NULL);
+    if (!npub) { hv_translate_unit_links_clear(); return 0; }
+    if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) == gen && !m->flush_pending) {
+        hv_tr_lock(m, HV_TR_PUBLISH);
+        /* Patch the unit's direct links (the words put_branch_exit's unit_link left as B to their
+           fallback): each goes to the target block of the unit when the block is there and in B's
+           reach; a link with no target keeps its fallback (which exits at the target). One instruction
+           cache pass for all of them. */
+        uint32_t nlinks = hv_translate_unit_links();
+        static __thread uint32_t *words[UNIT_MAX_LINKS];
+        uint32_t nw = 0;
+        for (uint32_t l = 0; l < nlinks; l++) {
+            uint32_t *word = NULL;
+            uint64_t target = 0;
+            hv_translate_unit_link_get(l, &word, &target);
+            if (!word) continue;
+            uint64_t tpa = (page_pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (target & ((1ull << HV_TLB_PAGE_BITS) - 1));
+            HvBlock *tb = hv_block_find(m, hv_block_hash(target, tpa, flags), target, tpa, flags, (uint32_t)gen);
+            if (!tb || !tb->code) continue;
+            int64_t off = tb->code - word;
+            if (off < -(1 << 25) || off >= (1 << 25)) continue;
+            uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+            hv_jit_write(&m->jit, word, &insn, 4);
+            if (nw < UNIT_MAX_LINKS) words[nw++] = word;
+        }
+        if (nw) hv_jit_finish_words(&m->jit, words, nw);
+        hv_tr_unlock(m);
+        m->stats.unit_passes++;
+        m->stats.unit_blocks += nplaced;
+        m->stats.unit_links += nw;
+    }
+    hv_translate_unit_links_clear();
+    return 0;
+}
 
 uint32_t hv_translate_placed_seg(void) { return E.place_seg; }
 
 void hv_translate_discard_slots(HvMachine *m) {
     Emit *e = &E;
     for (uint32_t k = 0; k < e->nsite; k++) {
+        if (e->site[k].slot == HV_TC_SITE_UNIT) continue;
         uint32_t idx = e->site[k].slot;
         m->slots[idx] = 0;
         hv_slot_target_set(m, idx, 0);
@@ -3404,6 +3859,7 @@ int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg) {
         m->seg_slots_cap[seg] = cap;
     }
     for (uint32_t k = 0; k < e->nsite; k++) {
+        if (e->site[k].slot == HV_TC_SITE_UNIT) continue; /* a unit link: no slot to register */
         uint32_t idx = e->site[k].slot;
         m->seg_slots[seg][m->seg_slots_len[seg]++] = idx;
         if (m->slots[idx]) {
@@ -3560,6 +4016,17 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
     for (uint32_t k = 0; k < e->nsite; k++) {
         const HvTransCacheSite *s = &e->site[k];
         uint32_t code_words = s->cold ? e->pool_at : e->nhot, stub_words = s->stub_cold ? e->pool_at : e->nhot;
+        if (s->slot == HV_TC_SITE_UNIT) {
+            /* A page unit's direct branch: the word it names is its B (to the fallback until the unit's
+               linker patches it), and there is no stub or conditional word to check. */
+            int bad = s->at >= code_words;
+            if (!bad) bad = !hv_site_is_branch(&(s->cold ? e->cold : e->hot)[s->at]);
+            if (!bad) continue;
+            if (m->stats.plan_bad++ < 4)
+                fprintf(stderr, "hengevm: trans cache: plan at va %llx: unit site %u at %u cold %u out of hot %u, cold %u or not a branch; decoded again\n",
+                        (unsigned long long)b->va, k, s->at, (unsigned)s->cold, e->nhot, e->pool_at);
+            return 1;
+        }
         int bad = s->at >= code_words || stub_words < 3u || s->stub > stub_words - 3u ||
                   (s->has_cond && s->cond_at >= e->nhot);
         uint32_t word = bad ? 0 : (s->cold ? e->cold : e->hot)[s->at], cond = bad ? 0 : s->has_cond ? e->hot[s->cond_at] : 0;
@@ -3672,6 +4139,7 @@ int hv_translate_replay(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t
     if (rc != 0) return 1;
     Emit *e = &E;
     for (uint32_t k = 0; k < e->nsite; k++) {
+        if (e->site[k].slot == HV_TC_SITE_UNIT) continue; /* a unit link needs no slot */
         uint32_t slot = slot_take(m);
         if (slot == ~0u) {
             /* A stub names a slot in its data, and placement can only name one it was given: with

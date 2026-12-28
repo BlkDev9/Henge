@@ -85,6 +85,25 @@ PROGRAM boot27_kept_writes
     ldr x0, [x20, #0x400]
 END boot27_kept_writes
 
+// The same, with a direct store the code-page store island takes (HV_SMC_ISLAND):
+// x0 = page holding _boot27_leaf, x1 = iterations. Calls the leaf first so the
+// page carries code, lifts the store's base past the leaf with one add (a direct
+// store's base is the address the island checks with), then stores in a loop.
+PROGRAM boot27_island_writes
+    mov x20, x0
+    blr x20
+    add x21, x20, #0x400
+    mov x2, x1
+    movz x3, #0x7788
+    movk x3, #0x5566, lsl #16
+    movk x3, #0x3344, lsl #32
+    movk x3, #0x1122, lsl #48
+1:  str x3, [x21]
+    subs x2, x2, #1
+    b.ne 1b
+    ldr x0, [x21]
+END boot27_island_writes
+
 // Grouped memory mix over a 1 MB buffer: a 32-byte block per iteration with two
 // pair accesses and two single accesses on the same base (one group), x1 passes.
 // Copies bytes 0..15 of every 32-byte block to 16..31.

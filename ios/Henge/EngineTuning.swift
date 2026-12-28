@@ -81,6 +81,9 @@ enum EngineTuning {
             Knob(name: "HV_NO_RAS", title: "Returns through the branch cache only",
                  detail: "Returns look themselves up in the branch cache instead of using the return-address stack as a hint.",
                  on: "1", off: "0", defaultOn: false),
+            Knob(name: "HV_UNIT", title: "Translate a page's block starts together",
+                 detail: "A user page's other plausible block starts are translated in one pass, with the page's own branches linked directly between its blocks instead of through the dispatcher.",
+                 on: "1", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Memory and TLB", symbol: "memorychip", knobs: [
             Knob(name: "HV_WC", title: "Remember page-table walks",
@@ -114,6 +117,16 @@ enum EngineTuning {
             Knob(name: "HV_SMC_FINE", title: "Keep code on a page whose data changed",
                  detail: "Drops a page only when the write landed on instructions, or after 2048 such writes.",
                  on: "2048", off: "0", defaultOn: true),
+        ], choices: [
+            Choice(name: "HV_PIN_MB", title: "Pinned code tier",
+                   detail: "The kernel's high-address text and the dyld shared cache's read-only mapping are placed in a never-evicted part of the code cache, so the ring only holds code that can turn over.",
+                   defaultValue: "256",
+                   options: [
+                       Choice.Option(label: "Off", value: "0"),
+                       Choice.Option(label: "128 MB", value: "128"),
+                       Choice.Option(label: "256 MB", value: "256"),
+                       Choice.Option(label: "512 MB", value: "512"),
+                   ]),
         ]),
         KnobSection(title: "Translation cache", symbol: "externaldrive", knobs: [], choices: [
             Choice(name: "HV_TRANS_CACHE_SPILL_MB", title: "Spill size",

@@ -67,6 +67,32 @@ an indirect branch or another process's entry into the same code is answered
 from the cache instead of decoded; the recording gate still decides what the
 arena keeps. Both are engine settings switches (`HV_ANCHORS`, `HV_PRECACHE`).
 
+### The pinned tier and page units
+
+The JIT region has two parts (`HV_PIN_MB`). Its tail is the pinned tier: code
+placed there is never evicted, and the ring's segment turn-over only walks the
+front. The kernel's high-address EL1 text (the kernel and its kexts) and the
+dyld shared cache's read-only mapping (an anchored run whose first page carries
+`dyld_v1`) are placed there (`hv_translate_block_pins`), with their own
+per-thread chunk and trampoline; a pinned block's exit refuses a direct chain
+into a ring block (the ring's turn-over would leave its B over rewritten code),
+so it either chains within the pinned tier or keeps its slot and stub. A full
+flush clears both tiers (`hv_jit_reset`), and an eviction never touches the pin
+tier's block records or slots.
+
+With `HV_UNIT`, a page's first translation runs a page-unit pass
+(`hv_translate_unit_try`): the page's other plausible starts are translated in
+one pass, placed, and published, and every same-page exit whose target is one of
+the unit's starts is emitted as a direct B (`put_branch_exit`'s unit link: the
+`site` record's slot is the `HV_TC_SITE_UNIT` marker, with a cold fallback
+exit in the emitted words so the block is correct even before the link is made
+or when a plan is replayed outside a unit). Once all blocks are placed, the unit
+linker patches each link to the target block in the same tier and one
+instruction-cache pass covers them all. The unit's blocks carry `HV_MAKER_UNIT`
+and the pass runs once per page generation and flags (`HvRam.unit`); links that
+fall outside B's reach or to a block the unit did not place keep the fallback.
+
+
 The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool
 and a two- or three-word stub (a MOV when the address is not already in x6, an ADR to the descriptor and a
 branch to the block's 1 MB chunk's shared `hv_memslow_thunk` loader). The chunk's trampoline block at its
@@ -92,7 +118,13 @@ into one rotated `ADD` for the pointer. A writable page that carries
 translated code keeps a code-page write sentinel (`HV_TLB_WRITE_CODE`) in its entry instead of an
 invalid write tag: the inline check still sends every write to the slow path, while C paths read
 the mapping from the entry's read tag, so a write to a code page needs no walk while its code is
-still there.
+still there. A plain store into such a page whose write the SMC check keeps is answered in the
+block by the code-page store island (`HV_SMC_ISLAND`, `emit_smc_island`): the sentinel's slot
+names the page's word pair (`HvRam.smc`: the noted-part mask and the translations under way) in
+`pc_state->tlb_smc`, and the island runs hv_code_written's before/after check with two `LDAR`
+loads and the store inline, falling through to the refill stub (the helper path) when the write
+lands on noted code, crosses the page, or races a translation; the guest's flags (the host NZCV)
+are saved and restored around it.
 `core/mmu.c`'s walk cache remembers the *walk* (on by default, and a switch in the app's Engine settings; `HV_WC=0` turns it off; the cache answers only once the guest has drawn its first frame -- every weaker arm rule let iBootStage1's own table-building be served from it, and its memory panicked macOS 27 there): 16384 sets of four ways per CPU (65536 entries, 4 MB), a set 256 bytes (two cache lines, two ways each), holding the physical base, size, MAIR attribute, permission bits and the leaf descriptor it found and where it was read. The 2026-12-26/27 macOS 27 boots (`dc64c73b77bf`, `a314926d0d3c`) showed the 4096- and 8192-set caches at 22-44% hit rate late with 59-181K/s inserts into a full set, so the extra 2 MB and a per-set tree pseudo-LRU (replacing the global clock's arbitrary way choice) target both capacity and thrash. A hit is that entry and one read of the leaf descriptor (looking its address up in `m->ram`) instead of the walk's four dependent descriptor reads, and it answers only if the leaf still says what the walk read: xnu changes descriptors in place without a TLBI the cache saw (clearing access flags, invalidating PTEs), and they would otherwise be answered from the cache. A table above the leaf changed without a TLBI is not seen there; `HV_WC_CHECK` walks every hit for real and logs such an answer. `ram_of` and `ram_of_host` keep the last region on each thread, and a TLB-miss lookup checks the walk cache before the device TLB and computes its effective address, space, tag and set once for the lookup and the fill that follows.
 
 What it holds is keyed on everything a walk reads: the address space (`TTBR0` with the ASID that

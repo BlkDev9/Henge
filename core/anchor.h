@@ -40,6 +40,9 @@ void hv_anchor_init(HvMachine *m);
    at a low VA must never be anchored to a user mapping's extent. 0 when nothing applies. No
    walking: discovery is the caller's (hv_anchor_for_block). */
 uint64_t hv_map_anchor_lookup(HvMachine *m, uint64_t va, int user);
+/* 1 when the confirmed extent holding va is the dyld shared cache's read-only run (its first page carried
+   the dyld_v1 magic): such a mapping never turns writable, so its blocks go to the pinned tier. */
+int hv_anchor_pinned(HvMachine *m, uint64_t va);
 
 /* The same, discovering the mapping's anchor first when no extent holds va: the translating
    CPU's page tables are walked down once (bounded), the registry is grown, and the anchor (or 0)

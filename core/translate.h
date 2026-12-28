@@ -62,6 +62,21 @@ void hv_translate_discard_slots(HvMachine *m);
 int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg);
 /* Allocate a block slot in seg (exposed for replay/population paths). */
 HvBlock *hv_alloc_block_in_seg(HvMachine *m, uint32_t seg);
+/* Whether the block being placed (or replayed) goes to the pinned tier: EL1 high-VA code (the kernel
+   and its kexts) and the dyld shared cache's read-only run (core/anchor.c). Only when the region has a
+   pinned tier (HV_PIN_MB) and the block is not a one-shot plain translation. */
+int hv_translate_block_pins(HvMachine *m, uint64_t va, uint32_t flags);
+/* A block placed into the pinned tier does not chain into one in the ring: the ring's segment taken back
+   would leave its B pointing into overwritten code. */
+int hv_translate_placed_pinned(void);
+/* -- Page units (HV_UNIT). A user page's first translation translates the page's other block starts
+   in the same pass (each a plain translation whose same-page exits to the unit's own starts are direct
+   links, patched when every block of the unit has been placed), and publishes them. Called from lookup()
+   once the page just became code, with the block it just placed. Returns 0 when the pass ran, -1 when
+   it did not (already attempted for this generation and flags, or no page bytes). */
+int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags, uint64_t gen, HvBlock *first);
+/* The page unit's direct links, patched by the unit's linker (in the pass itself). */
+void hv_translate_unit_context(const uint8_t *map);
 uint32_t hv_translate_last_words(void);
 /* The emitter as a value to put in the cache's fingerprint: the stamp of this file's own source, so
    a build whose emitter changed never replays a plan a different emitter made. */

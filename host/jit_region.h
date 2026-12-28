@@ -5,6 +5,11 @@
 #include <stdint.h>
 
 #define HV_JIT_MAX_SEGS 64
+/* One segment index outside the ring for code that is never evicted (the pinned tier, HV_PIN_MB): the
+   tail of the region, after the ring's words (hv_jit_ring_words). Its blocks live in segment slot 64,
+   whose arrays HvMachine sizes to HV_JIT_SEG_SLOTS; eviction never picks it. */
+#define HV_JIT_PIN_SEG  HV_JIT_MAX_SEGS
+#define HV_JIT_SEG_SLOTS (HV_JIT_MAX_SEGS + 1)
 
 /* One executable region for translated blocks. Blocks are appended and never
    freed one by one. As a ring (hv_jit_ring): the region is cut into segments
@@ -26,6 +31,12 @@ typedef struct HvJitRegion {
     size_t capacity;    /* in instructions */
     size_t used;        /* in instructions */
     size_t limit;       /* in instructions; 0: all of it (HV_JIT_CAP: a smaller cache in the same region, to compare) */
+    /* The pinned tier (HV_PIN_MB): the last pin_words instructions of the usable region are reserved for code
+       that is never evicted -- the kernel and kexts (EL1) and the dyld shared cache's read-only mappings --
+       so the ring only holds code that can turn over. The ring uses the front of the region (hv_jit_ring_words),
+       and hv_jit_reserve_pin hands out the tail from pin_used. pin_words 0: no pinned tier. */
+    size_t pin_words;
+    size_t pin_used;
     int owned;          /* mapped here (closed here) rather than handed in */
     /* The ring: seg_words 0 means none. used is where the next reservation goes, end where reservations stop
        (the start of the oldest code still kept), and a reservation never crosses from one segment into the next. */
@@ -72,12 +83,20 @@ void hv_jit_poison(HvJitRegion *region, uint32_t *start, size_t words);
 
 /* Space for `words` instructions, or NULL when the region is full. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words);
+/* The words the ring may use: the usable region (limit or capacity) less the pinned tier. */
+size_t hv_jit_ring_words(const HvJitRegion *region);
+/* The words of the pinned tier, after the ring: the last hv_jit_pin_words of the usable region. */
+size_t hv_jit_pin_words(const HvJitRegion *region);
+/* Space for `words` instructions in the pinned tier (the tail of the region), or NULL when it is full.
+   Never taken back until a reset (a full flush). Any thread. */
+uint32_t *hv_jit_reserve_pin(HvJitRegion *region, size_t words);
 /* Mark the segment holding p as used: the guest entered code there since it was filled, so the ring keeps it
    over one that nothing has run in. Not a per-block-entry cost: the dispatcher samples its own entries
    (dispatch.c) and the paths that enter a block without it (fast_resume, ijc_resolve) call this. */
 static inline void hv_jit_use(HvJitRegion *region, const uint32_t *p) {
     size_t seg = region->seg_words;
     if (!seg || !p || p < region->base) return;
+    if ((size_t)(p - region->base) >= hv_jit_ring_words(region)) return; /* pinned: never evicted */
     uint32_t k = (uint32_t)((size_t)(p - region->base) / seg);
     if (k >= region->nseg || k == __atomic_load_n(&region->fill_seg, __ATOMIC_RELAXED)) return; /* being filled, not kept */
     uint32_t stamp = __atomic_add_fetch(&region->use_clock, 1, __ATOMIC_RELAXED);

@@ -34,7 +34,7 @@ static int init_rest(HvMachine *m);
 int hv_knob[HV_K_COUNT];
 /* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
 static int sync_boost_on;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -43,6 +43,12 @@ static void knobs_init(void) {
        holds, not what any emitter writes, so they are runtime policy, not emitter shape. */
     if (!getenv("HV_ANCHORS")) hv_knob[HV_K_ANCHORS] = 1;
     if (!getenv("HV_PRECACHE")) hv_knob[HV_K_PRECACHE] = 1;
+    /* HV_UNIT: a user page's blocks are translated in one pass (its own start, every in-page branch
+       target and the word after every call and indirect branch) and their in-page exits linked
+       directly at placement instead of through the dispatcher's chaining. Runtime policy only: the
+       emitted words are the same as a plain translation's. Off unless asked in the core build; the
+       app's Engine settings turn it on by default. */
+    if (!getenv("HV_UNIT")) hv_knob[HV_K_UNIT] = 0;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
     /* HV_SWITCH_FLUSH=2 (the checked skip): a local TLBI VMALLE1 within 20 us of a TTBR0 change is left out, one
        skip in 128 verified first with hv_tlb_check_all and the flush done if anything it kept no longer matches.
@@ -63,6 +69,10 @@ static void knobs_init(void) {
     /* On: a write to a page with translated code only drops its blocks when it lands on instructions one was made
        from (hv_code_written); the value is how many other writes a page takes before it is dropped anyway. */
     if (!getenv("HV_SMC_FINE")) hv_knob[HV_K_SMCFINE] = 2048;
+    /* On: a plain store into a code page whose write the SMC check would keep answers in the block (the
+       code-page store island), instead of leaving for the helper. Needs HV_SMC_FINE, whose protocol it
+       carries out; the emitted words change, so it is in knob_affects_cache. */
+    if (!getenv("HV_SMC_ISLAND")) hv_knob[HV_K_SMCISLAND] = 1;
     /* Off: HV_REVIVE puts back a stale block whose instructions did not change instead of translating it again. Off
        by default so the same build can be compared with it on and off, from the knob or the phone's settings. */
     if (!getenv("HV_REVIVE")) hv_knob[HV_K_REVIVE] = 0;
@@ -86,6 +96,7 @@ static int knob_affects_cache(int k) {
     case HV_K_MOVIMM:
     case HV_K_PREDSTAT:
     case HV_K_HOIST:
+    case HV_K_SMCISLAND:
         return 1;
     default:
         return 0;
@@ -572,6 +583,17 @@ static int init_rest(HvMachine *m) {
        device reaches its full flushes in minutes (henge-env.txt on iOS). */
     if (getenv("HV_JIT_CAP")) hv_knob[HV_K_JITCAP] = atoi(getenv("HV_JIT_CAP"));
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0;
+    /* HV_PIN_MB: the pinned tier's size in MB (0 or unset: none). The kernel (EL1, high VA) and the dyld
+       shared cache's read-only mapping are placed there and never evicted, so the ring only holds code
+       that can turn over. The app's Engine settings pass it (256 MB by default); nothing here assumes one,
+       so a test's region is the whole ring. */
+    {
+        size_t cap = m->jit.limit ? m->jit.limit : m->jit.capacity;
+        size_t pin = 0;
+        const char *pm = getenv("HV_PIN_MB");
+        if (pm && *pm) pin = ((size_t)atoi(pm) << 20) / sizeof(uint32_t);
+        m->jit.pin_words = pin && pin < cap ? pin : 0;
+    }
     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
     hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
     hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
@@ -1174,6 +1196,8 @@ void hv_stats_total(const HvMachine *m, HvStats *out) {
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         const uint64_t *own = (const uint64_t *)&m->percpu[i].stats;
         for (size_t k = 0; k < sizeof(HvStats) / sizeof(uint64_t); k++) sum[k] += __atomic_load_n(&own[k], __ATOMIC_RELAXED);
+        /* The code-page store island keeps its writes in the block: it bumps the CPU's own word. */
+        if (m->cpus[i]) out->smc_kept += __atomic_load_n(&m->cpus[i]->smc_kept_block, __ATOMIC_RELAXED);
     }
     /* Keyed by address, not counts: only the machine's copy has them. */
     memcpy(out->small_at, m->stats.small_at, sizeof out->small_at);
@@ -1221,9 +1245,9 @@ void hv_machine_free(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);
-        free(m->ram[i].code_mask);
-        free(m->ram[i].xlating);
+        free(m->ram[i].smc);
         free(m->ram[i].code_quiet);
+        free(m->ram[i].unit);
         free(m->ram[i].whint);
         free(m->ram[i].ijc_va);
         free(m->ram[i].xhead);
@@ -1232,7 +1256,7 @@ void hv_machine_free(HvMachine *m) {
     free(m->chunk_len);
     free(m->chunk_seg);
     free(m->chunk_next);
-    for (int i = 0; i < HV_JIT_MAX_SEGS; i++) free(m->seg_slots[i]);
+    for (int i = 0; i < HV_JIT_SEG_SLOTS; i++) free(m->seg_slots[i]);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         /* hv_run keeps a thread send right for statistics; CPU workers have ended. */
         if (m->percpu[i].thread) mach_port_deallocate(mach_task_self(), m->percpu[i].thread);
@@ -1314,11 +1338,12 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
     r->ijc_va = calloc(pages, sizeof *r->ijc_va);
     r->xhead = calloc(pages, sizeof *r->xhead);
-    r->code_mask = calloc(pages, sizeof *r->code_mask);
-    r->xlating = calloc(pages, sizeof *r->xlating);
+    r->smc = calloc(pages, sizeof *r->smc);
     r->code_quiet = calloc(pages, sizeof *r->code_quiet);
+    r->unit = hv_knob[HV_K_UNIT] ? calloc(pages, sizeof *r->unit) : NULL;
     r->code_hash = getenv("HV_CODE_CHECK") ? calloc(pages, sizeof *r->code_hash) : NULL;
-    return r->code_pages && r->page_gen && r->code_mask && r->xlating && r->code_quiet && r->whint && r->ijc_va && r->xhead ? 0 : -1;
+    return r->code_pages && r->page_gen && r->smc && r->code_quiet && r->whint && r->ijc_va && r->xhead &&
+           (!hv_knob[HV_K_UNIT] || r->unit) ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -1462,7 +1487,7 @@ void hv_reset_block_chunks(HvMachine *m) {
         m->chunk_next[c] = c + 1u < m->nblock_chunks ? c + 1u : ~0u;
     }
     m->free_chunk_head = m->nblock_chunks ? 0u : ~0u;
-    for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_chunk_head[i] = m->seg_chunk_tail[i] = ~0u;
+    for (int i = 0; i < HV_JIT_SEG_SLOTS; i++) m->seg_chunk_head[i] = m->seg_chunk_tail[i] = ~0u;
 }
 
 HvBlock *hv_block_at(HvMachine *m, const uint32_t *pc) {
@@ -1501,7 +1526,7 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        finish with the old code, as it would with a real instruction pipeline. */
     /* The parts noted as code go first: a block that notes its part after this was made under the new generation
        (it read the generation before its code), or is stale already. */
-    __atomic_store_n(&r->code_mask[pg], 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&r->smc[pg].mask, 0, __ATOMIC_SEQ_CST);
     r->code_quiet[pg] = 0;
     r->code_pages[pg] = 0;
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
@@ -1602,7 +1627,9 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
    Each page has a 64-bit mask, one bit per 256 bytes, set where a block's instructions lie (lookup in dispatch.c
    sets it after translating, having counted itself in xlating before it read the code), cleared when the page's
    blocks are dropped. The write is checked here both before it is made and after: a block made from bytes this
-   write changed either had its bits set by the second check, or was still counted in xlating then. A page that
+   write changed either had its bits set by the second check, or was still counted in xlating then. The same
+   check runs inline in translated code for plain stores (the code-page store island in translate.c), whose
+   TLB slot names the page's word pair through pc_state->tlb_smc. A page that
    stays protected has its writes take this slow path, so after hv_knob[HV_K_SMCFINE] of them without a drop the
    page is dropped anyway and takes writes inline again until code on it next runs.
 
@@ -1613,7 +1640,8 @@ int hv_code_written(HvMachine *m, HvRam *r, uint64_t pa, uint64_t len, int after
     int budget = hv_knob[HV_K_SMCFINE];
     if (budget > 0) {
         uint64_t bits = hv_code_bits(off & ((1ull << HV_TLB_PAGE_BITS) - 1), len);
-        if (!(__atomic_load_n(&r->code_mask[pg], __ATOMIC_SEQ_CST) & bits) && !__atomic_load_n(&r->xlating[pg], __ATOMIC_SEQ_CST)) {
+        HvPageSmc *s = &r->smc[pg];
+        if (!(__atomic_load_n(&s->mask, __ATOMIC_SEQ_CST) & bits) && !__atomic_load_n(&s->xlat, __ATOMIC_SEQ_CST)) {
             if (after) return 0;
             if (++r->code_quiet[pg] < budget) {
                 m->stats.smc_kept++;
@@ -1789,10 +1817,12 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     /* Everything but m and pc_state: other CPUs' TLBIs read those of a CPU
        being started (PSCI CPU_ON) at any time. */
     _Static_assert(offsetof(HvCpu, m) < offsetof(HvCpu, pc_state), "HvCpu layout");
+    uint64_t kept_blocks = cpu->smc_kept_block; /* a count like the stats: it stays across a reset */
     size_t a = offsetof(HvCpu, m), b = offsetof(HvCpu, pc_state);
     memset(cpu, 0, a);
     memset((char *)cpu + a + sizeof cpu->m, 0, b - a - sizeof cpu->m);
     memset((char *)cpu + b + sizeof cpu->pc_state, 0, sizeof *cpu - b - sizeof cpu->pc_state);
+    cpu->smc_kept_block = kept_blocks;
     cpu->m = m;
     cpu->slots_base = (uint64_t)(uintptr_t)m->slots;
     cpu->targets_base = (uint64_t)(uintptr_t)m->slot_target;
@@ -1820,6 +1850,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
     cpu->tlb_attr_base = (uint64_t)(uintptr_t)p->tlb_attr;
+    cpu->tlb_smc_base = (uint64_t)(uintptr_t)p->tlb_smc;
     cpu->gic_ptr = p->gic_ptr;
     cpu->gic_cpu_idx = p->gic_cpu_idx;
     cpu->gic_fast_fn = p->gic_fast_fn;

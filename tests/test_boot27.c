@@ -15,6 +15,7 @@
 DECLARE_PROGRAM(boot27_returns);
 DECLARE_PROGRAM(boot27_ibc);
 DECLARE_PROGRAM(boot27_kept_writes);
+DECLARE_PROGRAM(boot27_island_writes);
 DECLARE_PROGRAM(boot27_mem_mix);
 DECLARE_PROGRAM(boot27_blocks);
 extern const char boot27_programs_begin[], boot27_programs_finish[];
@@ -498,6 +499,68 @@ static int bench_kept_writes(void) {
     return bad;
 }
 
+static int bench_island_writes(void) {
+    static const TestProgram p = TEST_PROGRAM(boot27_island_writes);
+    static HvCpu init, out;
+    const uint32_t iters = 50000;
+    const uint64_t word = 0x1122334455667788ull;
+    memcpy(code_page, boot27_leaf, 8);
+    memset(code_page + 8, 0, 16384 - 8);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 305, (uint64_t)(uintptr_t)stack_buf + 32768);
+    init.x[0] = (uint64_t)(uintptr_t)code_page;
+    init.x[1] = iters;
+    int saved = hv_knob[HV_K_SMCFINE];
+    hv_knob[HV_K_SMCFINE] = 1 << 20; /* keep the page's code for the whole run */
+    if (run_jit(&m, &p, &init, &out, NULL)) { /* translate the blocks */
+        hv_knob[HV_K_SMCFINE] = saved;
+        return 1;
+    }
+    HvStats before, after;
+    m.stats_interval = 1000000;
+    hv_stats_total(&m, &before);
+    double t0 = now_ms();
+    int bad = run_jit(&m, &p, &init, &out, NULL);
+    double ms = now_ms() - t0;
+    hv_stats_total(&m, &after);
+    m.stats_interval = 0;
+    hv_knob[HV_K_SMCFINE] = saved;
+    uint64_t helpers = after.helper[HV_OP_MEM] - before.helper[HV_OP_MEM];
+    uint64_t kept = after.smc_kept - before.smc_kept;
+    printf("  island code-page stores 50000: %.2f ms, %llu MEM helpers, %llu kept\n", ms,
+           (unsigned long long)helpers, (unsigned long long)kept);
+    check("island writes", "value", out.x[0], word);
+    HvRam *cr = hv_ram_lookup(&m, (uint64_t)(uintptr_t)code_page);
+    check("island writes", "still code", cr && cr->code_pages[0] ? 1 : 0, 1);
+    /* The island answered every store in the block: no MEM helper ran, and the kept count
+       (the island's own, folded into smc_kept) is the loop's whole count. */
+    check("island writes", "no MEM helpers", helpers, 0);
+    check("island writes", "island kept the stores", kept, iters);
+    /* A write whose part is noted as code still leaves for the helper, which drops the page:
+       the island's check falls through, the block is gone and the store is still made. */
+    if (cr) {
+        uint64_t gen0 = __atomic_load_n(&cr->page_gen[0], __ATOMIC_RELAXED);
+        __atomic_store_n(&cr->smc[0].mask, hv_code_bits(0x400, 8), __ATOMIC_SEQ_CST);
+        m.stats_interval = 1000000;
+        hv_stats_total(&m, &before);
+        bad |= run_jit(&m, &p, &init, &out, NULL);
+        hv_stats_total(&m, &after);
+        m.stats_interval = 0;
+        uint64_t helpers2 = after.helper[HV_OP_MEM] - before.helper[HV_OP_MEM];
+        checks++;
+        if (out.x[0] != word || cr->code_pages[0] ||
+            __atomic_load_n(&cr->page_gen[0], __ATOMIC_RELAXED) == gen0 || helpers2 == 0) {
+            printf("  FAIL island writes: a write on noted code did not take the fallback "
+                   "(value %llx, code %u, gen %llu -> %llu, %llu helpers)\n",
+                   (unsigned long long)out.x[0], cr->code_pages[0], (unsigned long long)gen0,
+                   (unsigned long long)__atomic_load_n(&cr->page_gen[0], __ATOMIC_RELAXED),
+                   (unsigned long long)helpers2);
+            failures++;
+        }
+    }
+    return bad;
+}
+
 static int bench_mem_mix(void) {
     static const TestProgram p = TEST_PROGRAM(boot27_mem_mix);
     static HvCpu init, out;
@@ -715,6 +778,7 @@ int main(void) {
     failures += bench_returns();
     failures += bench_ibc();
     failures += bench_kept_writes();
+    failures += bench_island_writes();
     failures += bench_mem_mix();
     failures += bench_mmu_mix();
     failures += bench_mmu_switch();

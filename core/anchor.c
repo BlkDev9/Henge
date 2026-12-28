@@ -39,7 +39,7 @@ uint64_t hv_map_anchor_lookup(HvMachine *m, uint64_t va, int user) {
     return 0;
 }
 
-static void publish_anchor(HvMachine *m, uint64_t base, uint64_t top) {
+static void publish_anchor(HvMachine *m, uint64_t base, uint64_t top, int pinned) {
     if (top <= base || top - base > HV_ANCHOR_SPAN_MAX) return;
     pthread_mutex_lock(&m->anchor_mu);
     for (uint32_t i = 0; i < m->nmap_anchors; i++) {
@@ -47,6 +47,7 @@ static void publish_anchor(HvMachine *m, uint64_t base, uint64_t top) {
             uint64_t span = top - base;
             if (span > __atomic_load_n(&m->map_anchors[i].span, __ATOMIC_RELAXED))
                 __atomic_store_n(&m->map_anchors[i].span, span, __ATOMIC_RELAXED);
+            if (pinned) __atomic_store_n(&m->map_anchors[i].pinned, 1, __ATOMIC_RELAXED);
             pthread_mutex_unlock(&m->anchor_mu);
             return;
         }
@@ -54,13 +55,25 @@ static void publish_anchor(HvMachine *m, uint64_t base, uint64_t top) {
     if (m->nmap_anchors < HV_MAP_ANCHORS) {
         uint32_t i = m->nmap_anchors;
         __atomic_store_n(&m->map_anchors[i].base, base, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->map_anchors[i].pinned, (uint8_t)(pinned != 0), __ATOMIC_RELAXED);
         __atomic_store_n(&m->map_anchors[i].span, top - base, __ATOMIC_RELAXED);
         __atomic_store_n(&m->nmap_anchors, i + 1, __ATOMIC_RELEASE);
-        fprintf(stderr, "hengevm: user mapping anchored at %llx (a block at %llx, %llu MB below it)\n",
+        fprintf(stderr, "hengevm: user mapping anchored at %llx (a block at %llx, %llu MB below it)%s\n",
                 (unsigned long long)base, (unsigned long long)top - 1,
-                (unsigned long long)((top - base) >> 20));
+                (unsigned long long)((top - base) >> 20), pinned ? " (dyld shared cache: pinned)" : "");
     }
     pthread_mutex_unlock(&m->anchor_mu);
+}
+
+int hv_anchor_pinned(HvMachine *m, uint64_t va) {
+    if (!m || !va || (va >> 55) & 1) return 0;
+    uint32_t n = __atomic_load_n(&m->nmap_anchors, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n && i < HV_MAP_ANCHORS; i++) {
+        uint64_t base = __atomic_load_n(&m->map_anchors[i].base, __ATOMIC_RELAXED);
+        uint64_t span = __atomic_load_n(&m->map_anchors[i].span, __ATOMIC_RELAXED);
+        if (span && va - base < span) return __atomic_load_n(&m->map_anchors[i].pinned, __ATOMIC_RELAXED);
+    }
+    return 0;
 }
 
 static void publish_noanchor(HvMachine *m, uint64_t base, uint64_t top) {
@@ -114,6 +127,7 @@ static uint64_t anchor_discover(HvCpu *cpu, uint64_t va) {
     if (page < pg) return 0;
     uint64_t cur = page, low = page;
     uint64_t anchor = 0;
+    int pinned = 0;
     int cap = walk_steps();
     for (int steps = 0; steps < cap; steps++) {
         HvWalk w;
@@ -124,9 +138,9 @@ static uint64_t anchor_discover(HvCpu *cpu, uint64_t va) {
            was just walked. Without this every block past an extent's top would walk the whole
            way down again. */
         uint64_t known = hv_map_anchor_lookup(m, cur, 1);
-        if (known && cur - known < HV_ANCHOR_SPAN_MAX) { anchor = known; break; }
+        if (known && cur - known < HV_ANCHOR_SPAN_MAX) { anchor = known; pinned = hv_anchor_pinned(m, cur); break; }
         const uint8_t *p = hv_phys_ptr(m, w.pa & ~pgmask, 8);
-        if (p && !memcmp(p, "dyld_v1", 7)) { anchor = cur; break; }
+        if (p && !memcmp(p, "dyld_v1", 7)) { anchor = cur; pinned = 1; break; }
         uint64_t bs = w.block_size >= pg && !(w.block_size & (w.block_size - 1)) ? w.block_size : pg;
         uint64_t base = cur & ~(bs - 1);
         if (base < pg) break;                              /* reached VA 0: no base below */
@@ -140,7 +154,7 @@ static uint64_t anchor_discover(HvCpu *cpu, uint64_t va) {
         return 0;
     }
     if (page - anchor >= HV_ANCHOR_SPAN_MAX) return 0;     /* too far above its base to be worth anchoring */
-    publish_anchor(m, anchor, page + pg);
+    publish_anchor(m, anchor, page + pg, pinned);
     return anchor;
 }
 

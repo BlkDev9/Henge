@@ -265,14 +265,18 @@ int main(void) {
         memset(code + 0x1000, 0, 0x200);
         hv_dma_written(&m, ADDR(code), 16384);
         TestProgram copy = {far.name, NULL, code, code + ((const char *)far.end - (const char *)far.start)};
-        uint64_t smc0 = m.stats.flush_smc, kept0 = m.stats.smc_kept;
+        HvStats s0, s1;
+        hv_stats_total(&m, &s0);
         if (!run(&copy, &c, 0)) {
+            hv_stats_total(&m, &s1);
             check("smc_far", "data read back", c.x[6], 0x55);
             check("smc_far", "new code ran", c.x[8], 1);
             check("smc_far", "rewritten code ran", c.x[9], 2);
             if (hv_knob[HV_K_SMCFINE]) {
-                check("smc_far", "writes that kept the blocks", m.stats.smc_kept - kept0, 3);
-                check("smc_far", "writes that dropped them", m.stats.flush_smc - smc0, 1);
+                /* One write is the direct store the code-page store island keeps (HV_SMC_ISLAND,
+                   counted in smc_kept with the helper's); two take the helper; one drops the page. */
+                check("smc_far", "writes that kept the blocks", s1.smc_kept - s0.smc_kept, 3);
+                check("smc_far", "writes that dropped them", s1.flush_smc - s0.flush_smc, 1);
             }
         }
     }

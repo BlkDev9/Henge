@@ -193,6 +193,10 @@ typedef struct HvCpu {
     uint64_t gic_ptr;        /* 0x5e8 */
     uint64_t gic_cpu_idx;    /* 0x5f0 */
     uint64_t gic_fast_fn;    /* 0x5f8 */
+    /* 0x600: &pc_state->tlb_smc[0], the code-page store island's per-slot SMC word pairs (x28 is
+       in reach of one ADD #imm, LSL #12; keep what comes after 16 MB away). */
+    uint64_t tlb_smc_base;   /* 0x600 */
+    uint64_t smc_kept_block; /* 0x608: code-page stores the island kept in the block (hv_stats_total adds it to smc_kept) */
     /* 0x1000: the return tables (HV_RET_BITS entries of {tag, host address} for each flags
        value), and 0x801000: the TLB. Both are fixed offsets from x28 that translated code
        reaches with one ADD #imm, LSL #12 (the constants the emitter builds must stay below
@@ -354,6 +358,8 @@ typedef struct HvCpu {
 #define HV_CPU_GIC_PTR      0x5e8
 #define HV_CPU_GIC_CPU_IDX  0x5f0
 #define HV_CPU_GIC_FAST_FN  0x5f8
+#define HV_CPU_TLB_SMC_BASE 0x600 /* &pc_state->tlb_smc[0]: the code-page store island's SMC word pairs */
+#define HV_CPU_SMC_KEPT_BLOCK 0x608 /* the island's kept stores (hv_stats_total adds them to smc_kept) */
 #define HV_CPU_CNTP_CTL    0x588
 #define HV_CPU_CNTP_CVAL   0x590
 
@@ -446,6 +452,8 @@ _Static_assert(sizeof(HvTlbEntry) == 32, "TLB entries are indexed with lsl #5");
 _Static_assert(offsetof(HvTlbEntry, addend) == 8 && offsetof(HvTlbEntry, write_tag) == 16 &&
                offsetof(HvTlbEntry, exec_tag) == 24, "TLB entry field layout used by translated code");
 _Static_assert(HV_CPU_TLB % 4096 == 0, "TLB base is added to its table offset with one ADD #imm, LSL #12");
+_Static_assert(offsetof(HvCpu, tlb_smc_base) == HV_CPU_TLB_SMC_BASE, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, smc_kept_block) == HV_CPU_SMC_KEPT_BLOCK, "HvCpu layout");
 
 /* Why the last block returned to the dispatcher. */
 enum {

@@ -264,13 +264,14 @@ struct MacSettingsView: View {
         }
     }
 
-    /// The Unlock card: the Mac's password, for the biometric unlock at its login screen.
+    /// The Biometrics card: the Mac's password, for the biometric unlock at its login screen.
     /// The password lives in this device's Keychain (GuestPassword), never in UserDefaults;
-    /// the toggle only remembers that the feature is on. Saved on submit (Done) — the note
-    /// says so, since a field edited and left without Done keeps the old one.
+    /// the toggle only remembers that the feature is on. Saved with the Save button under
+    /// the field (or submit, Done) — the note says so, since a field edited and left
+    /// without saving keeps the old one.
     private var unlockSection: some View {
         VStack(spacing: 0) {
-            DeskHeading("Unlock", symbol: "lock.open")
+            DeskHeading("Biometrics", symbol: "lock.open")
             VStack(alignment: .leading, spacing: 12) {
                 Toggle(isOn: $biometricUnlock) {
                     Text("Unlock with Face ID or Touch ID").font(.system(size: 16))
@@ -286,8 +287,12 @@ struct MacSettingsView: View {
                     // so keep Password AutoFill (and its strong-password fill) out of it.
                     .textContentType(.oneTimeCode)
                     .onSubmit { GuestPassword.save(guestPassword, for: mac.id) }
+                // The confirm below the field itself: a tap stores what is typed now, so
+                // saving does not rest on the keyboard's Done alone.
+                Button("Save Password") { GuestPassword.save(guestPassword, for: mac.id) }
+                    .font(.system(size: 16, weight: .semibold)).foregroundStyle(Desk.accentLight)
                 Text(guestPassword.isEmpty
-                     ? "When macOS reaches its login screen, Henge asks for Face ID or Touch ID and types this password in for you. It stays in this \(Device.name)'s Keychain and goes nowhere else. Type it and tap Done to save; clear the field and tap Done to remove it. Symbols follow the keyboard layout chosen in Settings › Keyboard."
+                     ? "When macOS reaches its login screen, Henge asks for Face ID or Touch ID and types this password in for you. It stays in this \(Device.name)'s Keychain and goes nowhere else. Type it and tap Save Password to store it; clear the field and tap Save Password to remove it. Symbols follow the keyboard layout chosen in Settings › Keyboard."
                      : "Saved. It is typed when the Mac shows its login screen, after Face ID or Touch ID. It is also typed when the Mac locks later, which unlocks it the same way.")
                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
             }

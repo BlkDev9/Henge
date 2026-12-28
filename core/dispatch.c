@@ -119,7 +119,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->nxchained = 0;
     m->slot_trash_head = 0;
     if (m->free_bits) memset(m->free_bits, 0, (size_t)m->free_words * sizeof *m->free_bits);
-    for (int i = 0; i < HV_JIT_MAX_SEGS; i++) m->seg_slots_len[i] = 0;
+    for (int i = 0; i < HV_JIT_SEG_SLOTS; i++) m->seg_slots_len[i] = 0;
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
     hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
@@ -330,12 +330,12 @@ static void evict_scan(HvMachine *m, uint64_t deadline, uint32_t gap) {
    that finishes the scan, with every CPU stopped. */
 static void evict_bucket(HvMachine *m) {
     uint32_t n = m->evict_n;
-    uint32_t count[HV_JIT_MAX_SEGS];
-    uint32_t off[HV_JIT_MAX_SEGS + 1], cursor[HV_JIT_MAX_SEGS];
+    uint32_t count[HV_JIT_SEG_SLOTS];
+    uint32_t off[HV_JIT_SEG_SLOTS + 1], cursor[HV_JIT_SEG_SLOTS];
     memset(count, 0, sizeof count);
     for (uint32_t i = 0; i < n; i++) count[evict_cross_seg[i]]++;
     off[0] = 0;
-    for (int s = 0; s < HV_JIT_MAX_SEGS; s++) off[s + 1] = off[s] + count[s];
+    for (int s = 0; s < HV_JIT_SEG_SLOTS; s++) off[s + 1] = off[s] + count[s];
     memcpy(cursor, off, sizeof cursor);
     evict_order = evict_grow(evict_order, &evict_order_cap, (size_t)n + 1, sizeof *evict_order);
     for (uint32_t i = 0; i < n; i++) evict_order[cursor[evict_cross_seg[i]]++] = evict_cross[i];
@@ -1020,7 +1020,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
        TLB; two CPUs doing it at once is harmless). */
     /* HV_SMC_FINE: counted as translating this page before its code is read, until the block's part of the page is
        noted (hv_code_written: a write that finds neither drops nothing). */
-    __atomic_add_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
     int new_code_page = !__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED);
     if (new_code_page) {
         __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
@@ -1040,8 +1040,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         int changed = 0;
         HvBlock *s = find_stale(m, h, va, pa, flags, gen, code, avail, &changed);
         if (s) {
-            __atomic_or_fetch(&ram->code_mask[pg], hv_code_bits((pa - ram->pa) & ((1ull << HV_TLB_PAGE_BITS) - 1), 4ull * s->ninsns), __ATOMIC_SEQ_CST);
-            __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+            __atomic_or_fetch(&ram->smc[pg].mask, hv_code_bits((pa - ram->pa) & ((1ull << HV_TLB_PAGE_BITS) - 1), 4ull * s->ninsns), __ATOMIC_SEQ_CST);
+            __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
             hv_tr_lock(m, HV_TR_REVIVE);
             b = find(m, h, va, pa, flags, gen); /* another CPU may have made it by now */
             if (!b) {
@@ -1077,11 +1077,11 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, phase0, __ATOMIC_RELAXED);
     /* HV_SMC_FINE: the 256-byte parts this block's instructions lie in, noted before the count goes (a write that
        finds neither the bits nor a translation under way drops nothing). */
-    if (!failed) __atomic_or_fetch(&ram->code_mask[pg], hv_code_bits((pa - ram->pa) & ((1ull << HV_TLB_PAGE_BITS) - 1), 4ull * (nb.ninsns ? nb.ninsns : 1)), __ATOMIC_SEQ_CST);
+    if (!failed) __atomic_or_fetch(&ram->smc[pg].mask, hv_code_bits((pa - ram->pa) & ((1ull << HV_TLB_PAGE_BITS) - 1), 4ull * (nb.ninsns ? nb.ninsns : 1)), __ATOMIC_SEQ_CST);
     /* HV_REVIVE: the sum of the instructions this block is made from, taken while the page still counts this
        translation: a write landing now drops the page, and the block is published stale with no sum. */
     uint64_t sum = hv_knob[HV_K_REVIVE] && !failed ? code_sum(code, nb.ninsns) : 0;
-    __atomic_sub_fetch(&ram->xlating[pg], 1, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
     if (failed) goto flush_unlocked;
     if (m->stats_interval) {
         m->stats.translate_ticks += mach_absolute_time() - t0;
@@ -1152,17 +1152,22 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
     /* Its plan was kept by placement (record_plan), which is the only place that has the words. */
     hv_tr_unlock(m);
-    /* The page pre-decode pass (core/translate.c): once, when this translation made the page
-       carry code, record the page's other plausible block starts as plans, so a return, an
-       indirect branch or another process's call into the same code is answered from the cache
-       instead of decoded. Runs on this CPU's thread after publish: it takes the cache's own
+    /* The page unit pass (core/translate.c, HV_UNIT): once, when this translation made the page carry
+       code, translate the page's other plausible block starts in one pass, placed with their in-page
+       exits linked directly; then the pre-decode pass records plans for the page's starts (for a boot
+       that will replay them). Both run on this CPU's thread after publish: they take the cache's own
        lock, and no locks above are held here. */
-    if (new_code_page && user_block && !once && m->trans_cache.recording) {
+    if (new_code_page && !once) {
         uint64_t pgmask = (1ull << HV_TLB_PAGE_BITS) - 1;
         uint64_t page_va = va & ~pgmask;
-        hv_translate_precache_page(cpu, page_va, pa - (va & pgmask), flags,
-                                   __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE),
-                                   (void *)((char *)code - (va & pgmask)), va);
+        uint64_t page_pa = pa & ~pgmask;
+        uint32_t page_gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+        int unit_ran = 0;
+        if (hv_knob[HV_K_UNIT] && ram->unit && !m->trace && m->log < 2)
+            unit_ran = hv_translate_unit_try(cpu, page_va, page_pa, flags, page_gen, b) == 0;
+        if (!unit_ran && user_block && m->trans_cache.recording)
+            hv_translate_precache_page(cpu, page_va, page_pa, flags, page_gen,
+                                       (void *)((char *)code - (va & pgmask)), va);
     }
     if (m->stats_interval) {
         /* The two 2 MB seen bitmaps and the cold-cache bitmap are diagnostics: updated after the lock
@@ -2166,6 +2171,12 @@ static void chain(HvMachine *m, uint32_t *slot, HvBlock *b) {
        holds a B (hv_site_is_branch): a slot whose site no longer names one is not this exit's any more, and a write
        there would land in the middle of another block. It is left to its stub, as an exit that could not reach is. */
     site = hv_slot_dec(m, m->slot_site[idx]);
+    /* A pinned block's exit (the kernel, the shared cache) must not get a direct B into ring code: the ring
+       segment taken back would leave the pinned B pointing into overwritten code. The slot still names the
+       target (the stub follows it, and a ring eviction clears it through the slot's tag as usual). */
+    int site_pinned = site && hv_jit_seg_of(m, site) == HV_JIT_PIN_SEG;
+    int target_pinned = hv_jit_seg_of(m, b->code) == HV_JIT_PIN_SEG;
+    int may_patch = !site_pinned || target_pinned;
     int64_t off = site ? b->code - site : 0;
     if (!hv_site_is_branch(site)) {
         /* The site names no B: the word belongs to another block than this exit's, so the write is skipped. The first
@@ -2174,14 +2185,14 @@ static void chain(HvMachine *m, uint32_t *slot, HvBlock *b) {
             fprintf(stderr, "hengevm: chain: slot %u's site rx+%llx is not a B (word %08x); block rx+%llx's exit left to its stub\n",
                     idx, (unsigned long long)(site - m->jit.base) * 4, *site,
                     (unsigned long long)(b->code - m->jit.base) * 4);
-    } else if (off >= -(1 << 25) && off < (1 << 25)) {
+    } else if (may_patch && off >= -(1 << 25) && off < (1 << 25)) {
         uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
         hv_jit_write(&m->jit, site, &insn, 4);
         patched = 1;
         finish_site = site;
     }
     uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
-    if (!xa && cond) { /* the conditional branch to that stub, too */
+    if (may_patch && !xa && cond) { /* the conditional branch to that stub, too */
         uint32_t insn = *cond;
         if (hv_branch_retarget(&insn, b->code - cond)) {
             hv_jit_write(&m->jit, cond, &insn, 4);

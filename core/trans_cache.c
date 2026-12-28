@@ -156,7 +156,7 @@ static void plan_write(unsigned char *b, const HvTransCachePlan *p) {
     q = b + align8((size_t)(q - b));
     for (uint32_t k = 0; k < p->nsite; k++, q += 24) {
         put_u64(q + 0, p->site[k].target);
-        put_u32(q + 8, 0);   /* slot: a number for one run only; replay hands out its own */
+        put_u32(q + 8, p->site[k].slot == HV_TC_SITE_UNIT ? HV_TC_SITE_UNIT : 0); /* a slot number is one run's; a unit link keeps its marker */
         put_u16(q + 12, p->site[k].at);
         put_u16(q + 14, p->site[k].stub);
         put_u16(q + 16, p->site[k].cond_at);

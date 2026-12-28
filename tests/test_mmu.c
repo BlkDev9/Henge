@@ -716,7 +716,7 @@ int main(void) {
         if (hv_mmu_access(&cpu, va, HV_ACC_WRITE, 1, &pa) || pa != 0xA0000000ull)
             printf("  FAIL DC ZVA: page did not fill (%llx)\n", (unsigned long long)pa), failures++;
         __atomic_store_n(&ram->code_pages[0], 1, __ATOMIC_SEQ_CST);
-        ram->code_mask[0] = ~0ull;
+        ram->smc[0].mask = ~0ull;
         hv_tlb_protect_code_page(&cpu, ram, 0);
         HvTlbEntry *e = hv_tlb_ent(&cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(&cpu, 1));
         checks++;
@@ -726,7 +726,7 @@ int main(void) {
         if (hv_sysreg_sys(&cpu, 0xd50b7420u, 0) != 0) printf("  FAIL DC ZVA: took a fault\n"), failures++;
         checks += 4;
         if (ram->code_pages[0]) printf("  FAIL DC ZVA: page stayed marked as code\n"), failures++;
-        if (ram->code_mask[0]) printf("  FAIL DC ZVA: page's code mask stayed set\n"), failures++;
+        if (ram->smc[0].mask) printf("  FAIL DC ZVA: page's code mask stayed set\n"), failures++;
         if (e->write_tag != va - HV_TLB_ADJ)
             printf("  FAIL DC ZVA: write tag was not refilled (%llx)\n", (unsigned long long)e->write_tag), failures++;
         int block_ok = 1;
@@ -810,7 +810,7 @@ int main(void) {
                 printf("  FAIL kept store: kept write of a code page failed (bytes %08x, code %u)\n",
                        *(uint32_t *)(ram->host + 0x80), ram->code_pages[0]), failures++;
             /* A write that does land on a block's bytes drops the page and still writes the word. */
-            __atomic_store_n(&ram->code_mask[0], hv_code_bits(0x80, 4), __ATOMIC_SEQ_CST);
+            __atomic_store_n(&ram->smc[0].mask, hv_code_bits(0x80, 4), __ATOMIC_SEQ_CST);
             cpu.x[1] = 0x12345678u;
             rc = hv_mem_emulate(&cpu, str_w1_x0, 0x1000);
             checks++;

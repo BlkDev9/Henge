@@ -1054,7 +1054,10 @@ struct SessionView: View {
     /// (`cameBack`, queued behind the pause on InstantResume's own queue). The session's
     /// `state` is a poll behind: wait on the engine's own state, and let the Mac settle
     /// before typing — `henge_vm_key` drops every key while the engine is paused, so
-    /// typing a moment too early lost the whole password.
+    /// typing a moment too soon lost the whole password. At the login screen the window's
+    /// picture can still be filling in after a resume, and keys sent into the window as it
+    /// appeared could lose the first of them: wait there for the picture to settle before
+    /// the settle every typing takes.
     private func typePasswordAfterSheet(_ password: String) async {
         var back = 0.0
         while !Task.isCancelled, !closing, back < 10,
@@ -1063,10 +1066,41 @@ struct SessionView: View {
             back += 0.1
         }
         guard !Task.isCancelled, henge_vm_state() == 1, !closing else { return }
-        try? await Task.sleep(for: .milliseconds(400))
+        await settleLoginPicture()
         guard !Task.isCancelled, henge_vm_state() == 1, !closing else { return }
         await Keys.typePrecisely(password)
         await Keys.typePrecisely("\n")
+    }
+
+    /// At the login screen, wait until the Mac's picture stops filling in (three 100 ms
+    /// lit-share samples alike) before keys go in, bounded so a screen this app cannot
+    /// read still types; elsewhere — a lock screen or a password sheet in an app — only
+    /// the typing's settle applies.
+    private func settleLoginPicture() async {
+        let settle = 0.65
+        if pastLoginScreen {
+            try? await Task.sleep(for: .milliseconds(Int(settle * 1000)))
+            return
+        }
+        let height = max(1, Int(CGFloat(64) / mac.aspect))
+        let started = Date()
+        var previous: Double?
+        var still = 0
+        while !Task.isCancelled, !closing, henge_vm_state() == 1 {
+            let elapsed = Date().timeIntervalSince(started)
+            if elapsed >= 2.5 { break }
+            let share = await Task.detached(priority: .userInitiated) {
+                MacPreview.litShare(width: 64, height: height)
+            }.value
+            if let share {
+                still = previous.map { abs(share - $0) < 0.003 ? still + 1 : 0 } ?? 0
+                previous = share
+            }
+            if elapsed >= settle, still >= 2 { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let remaining = settle - Date().timeIntervalSince(started)
+        if remaining > 0 { try? await Task.sleep(for: .milliseconds(Int(remaining * 1000))) }
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.

@@ -119,33 +119,21 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 23: in addition to version 13's shrunken exit stub (a slot number instead of
-inline slot/target data) and pool records packing a canonical guest address into the low 48 bits
-with flags, op or refill parameters above it (`HV_TC_POOL_PC48`), the emitter inlines CLREX, elides
-NOP/BTI hints and fuses an ADR/ADRP with the ADD that finishes its address (version 14), groups
-now call the `HV_OP_GROUP` helper on a whole-range TLB miss instead of carrying a cold fallback copy
-of their instructions, and the cold indirect-branch-exit and return-miss tails branch through shared
-thunks in `HvCpu` (version 15), EL0 DAIF accesses are inlined behind a runtime `SCTLR_EL1.UMA`
-check while spurious `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` accesses take inline fast paths (version 16),
-unchanged `TTBR0_EL1`/`TTBR1_EL1` writes stay inline while `CNTV_TVAL_EL0` writes take an inline
-fast path when no timer line change or earlier deadline needs the helper (version 17), AT
-S1E1/S1E0 translations read `PAR_EL1` from a TLB hit and its MAIR attribute instead of calling the
-helper (version 18), `ICC_IAR1_EL1`/`ICC_EOIR1_EL1` for private and shared interrupts plus
-latch-only `ICC_SGI1R_EL1` delivery call `hv_gic_fast_entry` directly instead of the C helper
-(version 19), and the TLB widened to 16 bits (65536 entries per table, with `HV_CPU_RET_TAB` moved
-past it) while `ICC_IAR0_EL1`/`ICC_EOIR0_EL1` join the direct GIC routine (version 20), the
-shared TLB-miss slow path's two-word descriptor with its placement-patched retry offset in the
-first pool word (a pool-entry relocation, version 21), and the inline memory path's LDP tag+addend
-load in the reordered `HvTlbEntry` with its 4 KB-aligned base and 8-byte-access adjustment
-(version 22), and the return tables moved before the TLB in `HvCpu` and widened to 15-bit entry
-indices (`HV_CPU_RET_TAB` 0x1000, `HV_CPU_TLB` 0x801000), with the shared chunk loaders the cold
-stubs and helper calls now branch to (a boot's version 22 file holds the old TLB and return-table
-immediates and out-of-line branches, version 23). Version 24 follows the indirect-branch cache
-going from two ways in 131072 sets to eight ways in 32768 (the inline set-index width and shift
-change in every indirect branch and xjump) and the compact plan records -- a 16-byte header with
-16-bit counts, 6-byte links and 24-byte exits -- so a version 23 file's plan blobs are read at the
-old offsets; an older
-file holds the larger or helper-calling words and is made again.
+The format is at version 25, which lets a site's slot field carry `HV_TC_SITE_UNIT` for a page
+unit's direct branch, whose word is a B to its cold fallback rather than a chainable exit's stub.
+Version 24 followed the indirect-branch cache going from two ways in 131072 sets to eight ways in
+32768 (the inline set-index width and shift change in every indirect branch and xjump) and the
+compact plan records -- a 16-byte header with 16-bit counts, 6-byte links and 24-byte exits, so a
+version 23 file's plan blobs are read at the old offsets; earlier bumps covered the inlined CLREX,
+elided hints and fused ADR/ADRP+ADD pairs (version 14), groups refilling their TLB range through
+`HV_OP_GROUP` and the shared cold indirect-branch/return tails (version 15), EL0 DAIF and spurious
+ICC fast paths (version 16), unchanged TTBR writes and the inline CNTV_TVAL_EL0 write (version 17),
+inline AT S1E1/S1E0 reading `PAR_EL1` from a hit (version 18), the direct `hv_gic_fast_entry` ICC
+paths (version 19), the 16-bit TLB and ICC_IAR0/EOIR0 (version 20), the shared TLB-miss descriptor
+with its placement-patched retry offset (version 21), the reordered `HvTlbEntry` LDP tag+addend
+load and 4 KB-aligned base (version 22), and the return tables before the TLB with the shared chunk
+loaders (version 23); an older file holds the larger or helper-calling words and is made again.
+
 
 ## The anchors a plan is recorded under
 

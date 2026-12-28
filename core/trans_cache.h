@@ -41,7 +41,12 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 24u
+#define HV_TRANS_CACHE_VERSION 25u
+/* A site whose slot field is this is not a chainable exit: it is a page unit's direct branch (HV_UNIT),
+   linking one block of a page unit to another by a plain B; placement's unit linker patches its word,
+   and its cold fallback (which the emitted words carry) exits to the target if the link is never made.
+   Written into the plan's 24-byte site record in place of the zero every chainable exit's slot gets. */
+#define HV_TC_SITE_UNIT        0xffffffffu
 /* Bump with any change to what hv_translate_emit writes or to this file's layout: a file from
    another emitter must not be replayed. Version 4 is the bump that follows replay no longer
    placing what it fills: a file written before it can hold blocks whose second placement recorded
@@ -108,10 +113,13 @@
    eight ways in 32768 (the inline lookup's set-index width and shift change in every
    indirect branch and xjump), and the compact plan records: a 16-byte header with 16-bit
    counts, 6-byte links and 24-byte exits (a version 23 plan's 28-byte header, 12-byte links
-   and 32-byte exits would be read at the wrong offsets). hv_translate_emitter_stamp
+   and 32-byte exits would be read at the wrong offsets). Version 25 follows a site's slot
+   field carrying HV_TC_SITE_UNIT for a page unit's direct branch (its word is a B to a cold
+   fallback, not a chainable exit's stub), so a unit plan replays its links instead of taking
+   the marker for slot 0. hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses
    the file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-24"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-25"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in

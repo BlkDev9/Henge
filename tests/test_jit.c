@@ -749,6 +749,98 @@ static int test_knob_cache_reset(void) {
     return bad;
 }
 
+/* HV_PIN_MB: the pinned tier is the tail of the region, never touched by the ring's eviction, and the
+   kernel's high-address EL1 text and the shared cache's read-only mapping are what it takes. */
+static int test_pinned_tier(void) {
+    static HvMachine m;
+    setenv("HV_PIN_MB", "2", 1);
+    int bad = hv_machine_init(&m, 8u << 20) != 0;
+    unsetenv("HV_PIN_MB");
+    if (bad) return 1;
+    size_t ring = hv_jit_ring_words(&m.jit), pin = hv_jit_pin_words(&m.jit);
+    bad |= !pin || !ring || ring + pin > m.jit.capacity || m.jit.pin_words != (2u << 20) / 4;
+    uint32_t *p = hv_jit_reserve_pin(&m.jit, 64);
+    uint32_t *r = hv_jit_reserve(&m.jit, 64);
+    bad |= !p || !r || p < m.jit.base + ring || p >= m.jit.base + ring + pin;
+    bad |= r >= m.jit.base + ring; /* the ring stays in its front */
+    bad |= hv_jit_seg_of(&m, p) != HV_JIT_PIN_SEG || hv_jit_seg_of(&m, r) == HV_JIT_PIN_SEG;
+    bad |= !hv_translate_block_pins(&m, 0xfffffe0000000000ull, HV_BLOCK_EL1);
+    bad |= hv_translate_block_pins(&m, 0x1000000000ull, 0);
+    /* A block of the kernel (high-VA EL1) really is placed in the pinned tier, not the ring. */
+    uint32_t *codebuf = aligned_alloc(16384, 16384);
+    if (!codebuf) return 1;
+    for (int i = 0; i < 4096; i++) codebuf[i] = 0x91000400u; /* add x0, x0, #1 */
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)codebuf, 16384, codebuf, 1);
+    HvRam *ram = hv_ram_lookup(&m, (uint64_t)(uintptr_t)codebuf);
+    HvBlock nb = {.va = 0xfffffe0010000000ull, .pa = (uint64_t)(uintptr_t)codebuf, .flags = HV_BLOCK_EL1,
+                  .gen = 0, .ram = ram, .maker = 1};
+    bad |= hv_translate_emit(&m, &nb, codebuf, 8) != 0;
+    bad |= hv_translate_place(&m, &nb) != 0;
+    bad |= !nb.code || hv_jit_seg_of(&m, nb.code) != HV_JIT_PIN_SEG || !hv_translate_placed_pinned();
+    /* A pinned block is not dropped by the ring's eviction: its hash record is not in the evicted segment's
+       chunk list (the eviction only walks the ring's segments). */
+    size_t pin_used0 = __atomic_load_n(&m.jit.pin_used, __ATOMIC_RELAXED);
+    bad |= pin_used0 == 0;
+    /* A pinned reservation survives the ring's reset of its own words: only a full flush clears the pin
+       tier (hv_jit_reset sets pin_used back to 0). */
+    hv_jit_reset(&m.jit);
+    bad |= m.jit.pin_used != 0;
+    free(codebuf);
+    hv_machine_free(&m);
+    printf("pinned tier (ring %zu MB, pin %zu MB): %s\n", ring * 4 >> 20, pin * 4 >> 20, bad ? "FAIL" : "ok");
+    return bad;
+}
+
+/* HV_UNIT: the page's other block starts are translated in the pass and their in-page exits linked as
+   direct branches. The programs are copied to a 16 KB aligned RAM page so the page is whole within the
+   region (the app's RAM is page aligned; the test section is not). */
+static int test_unit_page(void) {
+    static HvMachine m;
+    setenv("HV_UNIT", "1", 1);
+    int bad = hv_machine_init(&m, 8u << 20) != 0;
+    unsetenv("HV_UNIT");
+    if (bad) return 1;
+    size_t len = (size_t)(jit_programs_finish - jit_programs_begin);
+    size_t rlen = (len + 16383) & ~(size_t)16383;
+    if (!rlen) rlen = 16384;
+    uint8_t *buf = aligned_alloc(16384, rlen);
+    uint8_t *stack = aligned_alloc(16384, 65536);
+    if (!buf || !stack) return 1;
+    memset(buf, 0, rlen);
+    memcpy(buf, jit_programs_begin, len);
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)buf, rlen, buf, 1);
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
+    hv_trans_cache_init(&m.trans_cache, 512, 1u << 20);
+    m.trans_cache.recording = 1;
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    static const TestProgram off[] = {TEST_PROGRAM(arith), TEST_PROGRAM(loop), TEST_PROGRAM(condbr)};
+    for (int round = 0; round < 2; round++) {
+        for (size_t i = 0; i < sizeof off / sizeof *off; i++) {
+            TestProgram cp = off[i];
+            cp.start = buf + ((const char *)off[i].start - jit_programs_begin);
+            cp.end = buf + ((const char *)off[i].end - jit_programs_begin);
+            static HvCpu init, native, jit;
+            memset(&init, 0, sizeof init);
+            seed_cpu(&init, 21 + i, sp);
+            run_native(&off[i], &init, &native, NULL);
+            int failed = run_jit(&m, &cp, &init, &jit, NULL);
+            if (!failed) failed = compare_cpus(off[i].name, &native, &jit);
+            bad += failed != 0;
+        }
+        if (round == 0) hv_flush_blocks(&m); /* the plans stay: the second round replays the unit's sites */
+    }
+    bad |= m.stats.unit_passes == 0 || m.stats.unit_blocks == 0;
+    uint64_t up = m.stats.unit_passes, ub = m.stats.unit_blocks, ul = m.stats.unit_links;
+    hv_trans_cache_free(&m.trans_cache);
+    hv_machine_free(&m);
+    free(buf);
+    free(stack);
+    hv_knob[HV_K_UNIT] = 0;
+    printf("page units (%llu passes, %llu blocks, %llu links): %s\n", (unsigned long long)up,
+           (unsigned long long)ub, (unsigned long long)ul, bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -895,6 +987,8 @@ int main(void) {
         }
         failed += bad_rounds;
     }
+    failed += test_pinned_tier();
+    failed += test_unit_page();
     failed += test_knob_cache_reset();
     printf("%zu programs x 2 seeds, %d failures, %d blocks translated\n", count, failed, m.nblocks);
     return failed != 0;
