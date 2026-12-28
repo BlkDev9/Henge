@@ -23,11 +23,14 @@
    difference of the two bases, exactly as the kernel's plans are.
 
    Discovery runs on the translating CPU's own thread, once per run per boot: the registry
-   answers for every block after that. A descent that hits its step cap publishes the range it
-   walked as one that has no anchor, so a mapping whose base is far above the block (or whose
-   neighbours abut it) costs the walk once and nothing after. A block that gets no anchor is
-   recorded by its raw VA, as before. The bytes' hash at replay is what keeps a plan recorded
-   under one mapping from being placed over another mapping's code, as it does for the kernel's.
+   answers for every block after that, through a per-thread cache of the pages' answers (the
+   extent, or that the page has none) in front of the registry. A descent that hits its step cap
+   publishes the range it walked as one that has no anchor, so a mapping whose base is far above
+   the block (or whose neighbours abut it) costs the walk once and nothing after. Once the 2048
+   extents are used no further descent is paid: a page not in any extent records raw and is
+   remembered as unanchored. A block that gets no anchor is recorded by its raw VA, as before. The
+   bytes' hash at replay is what keeps a plan recorded under one mapping from being placed over
+   another mapping's code, as it does for the kernel's.
 
    HV_ANCHORS=0 turns the whole thing off: user blocks record by their raw VA, as before. */
 

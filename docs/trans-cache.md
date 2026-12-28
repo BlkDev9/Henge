@@ -153,8 +153,13 @@ invariant holds for them as it does for the kernel's, and it holds across proces
 map the same binary at different slides, and both compute the same `VA less the base`. Discovery runs
 once per run per boot, on the translating CPU's thread (one `user mapping anchored at` line per
 mapping); a descent that runs out of steps publishes the range it walked as one without an anchor, so
-a mapping whose base is far above the block costs one bounded walk and nothing after. `HV_ANCHORS=0`
-records user blocks by their raw VA again.
+a mapping whose base is far above the block costs one bounded walk and nothing after. Each thread
+keeps the answer for the pages it has asked about (the extent, or that the page has no anchor) in a
+256-slot cache in front of the registry, so every lookup of a page is a slot check rather than a scan
+of the 2048 extents; a descent that meets an extent it already reached grows that extent directly,
+without the registry's mutex or a scan, and once the registry is full no further descent is paid (a
+page outside every extent records raw and is remembered as unanchored). `HV_ANCHORS=0` records user
+blocks by their raw VA again.
 
 ## When it is used
 

@@ -6,6 +6,36 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A full anchor registry no longer makes every user translation scan it, and pays no further descent
+- The 2026-12-28 log (`0.3.5 (101) f7b355d96e0f`, macOS 15) has exactly 2048 `user mapping
+  anchored at` lines, all by 86 s into the session and every one a span under 1 MB (none says
+  `dyld shared cache: pinned`): `HV_MAP_ANCHORS` filled up in early boot and nothing after that
+  was anchored. Every user block translation then took the miss path of `anchor_find`: a scan of
+  all 2048 registry slots with no negative cache, in `lookup()` (`hv_anchor_for_block`), again in
+  `record_plan` and `hv_anchor_pinned` per placement, and again in `replay_fill` under the
+  translation cache's lock -- and `hv_translate_unit_try`'s up-to-64 candidates repeated that per
+  candidate. A page of an unanchored mapping also descended the page tables to its run's base and
+  called `publish_anchor`, which scanned all 2048 slots under `anchor_mu` only to find the registry
+  full, then `publish_noanchor` round-robined over 32 slots. The result: an idle desktop at
+  20-100K blocks/s with translation taking 100-202% of wall time (previous stats) and
+  `available-before-jetsam` at 500-763 MiB.
+- `core/anchor.c`: the thread-local cache is 256 slots direct-mapped by page (a page unit, a
+  pre-decode pass and a replay all ask for one page), holding either the extent or a known
+  unanchored page, and `hv_map_anchor_lookup`, `hv_anchor_pinned` and `hv_anchor_for_block` all
+  consult it, so the per-block lookups are a slot check instead of a scan. A descent that merges
+  into an extent it reached grows it with a CAS on `span` (`grow_anchor`), with no mutex and no
+  scan. A full registry is checked before any descent: the page is remembered as unanchored and
+  records raw, with no page-table walk and no publish (which previously walked and then scanned
+  the registry under the mutex). `HV_NO_ANCHORS` is 256 (`core/machine.h`); `core/anchor.h` and
+  `docs/trans-cache.md` say the same.
+- Not compiled or run: the build Mac was unreachable all session (`xcode_run_command`: `Limrun
+  build failed: Build start failed: HTTP 404`), so `make test_mmu`, `test_jit` and the rest of
+  `make test` still need a run there. The existing anchor cases in `tests/test_mmu.c` (descent,
+  growth, capped run, kernel rule, 26 mappings) should pass unchanged; no new test was added.
+- The log's six VideoToolbox `+dec`/`-dec` cycles with no decode and the missing wallpaper have no
+  change in `devices/vtdec*` since before the last good build `4af7f0d`; whether the guest was
+  starved under this translation load is for the next boot log to say.
+
 ### A restore's USB callbacks stay on their own thread, so a long install no longer loses its restored connection mid-write
 
 - A macOS 27 install that failed at "Writing macOS" (`henge: install step 2 20%`, `30%`, `40%`,

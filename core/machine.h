@@ -456,7 +456,7 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
    dyld shared cache, every app and framework -- was ever anchored, so the warm cache answered
    almost none of the desktop's plans across boots and every block there paid the descent again. */
 #define HV_MAP_ANCHORS 2048            /* mappings this boot has anchored */
-#define HV_NO_ANCHORS 32               /* runs a descent gave up on */
+#define HV_NO_ANCHORS 256              /* runs a descent gave up on */
 #define HV_ANCHOR_WALK_STEPS (1 << 20) /* a descent's cap: 16 GiB of 16 KB pages, 8 TiB of 8 MB blocks */
 #define HV_ANCHOR_SPAN_MAX (16ull << 30) /* how far above its base a block may sit and still be anchored */
 typedef struct HvMapAnchor {
