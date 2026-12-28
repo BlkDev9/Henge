@@ -3381,6 +3381,19 @@ static void record_plan(HvMachine *m, HvBlock *b) {
     int spill_only = admit == 1;
     const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)b->ninsns * 4);
     if (!guest || e->npool > HV_TRANS_CACHE_MAX_POOL || e->nocache) return;
+    /* The fingerprint over the first words the replay lookup will see: the same page's bytes,
+       up to four words or the page end, taken from the block's physical page. It is part of the
+       content and spill keys, so plans of other code pages at the same in-page offset (one-page
+       anchors) do not share their chains. */
+    uint32_t block_fp = 0;
+    uint32_t fp_words = ((1u << HV_TLB_PAGE_BITS) - (uint32_t)(b->va & ((1u << HV_TLB_PAGE_BITS) - 1))) / 4;
+    if (fp_words > 4) fp_words = 4;
+    const uint32_t *fp_code = fp_words ? hv_phys_ptr(m, b->pa, (size_t)fp_words * 4) : NULL;
+    if (!fp_code) {
+        fp_code = guest;
+        fp_words = b->ninsns < fp_words ? b->ninsns : fp_words;
+    }
+    if (fp_words) block_fp = hv_trans_cache_code_fp(fp_code, fp_words);
     /* A plan that calls the account-compatibility helper is not replayed: compat_match (the
        verified handler site, decided per boot from the guest's code and policy) chose it, and a
        replay does not ask again. */
@@ -3455,6 +3468,7 @@ static void record_plan(HvMachine *m, HvBlock *b) {
                                    base for an anchored EL0 one (core/anchor.c), 0 for the rest --
                                    what the lookup's invariant is, and what a replay slides the plan by. */
                                 .anchor = hv_map_anchor_lookup(m, b->va, !(b->flags & HV_BLOCK_EL1)) };
+    hv_trans_cache_entry_set_fp(&entry, block_fp);
     if (spill_only) hv_trans_cache_spill_put(c, &entry, &p);
     else hv_trans_cache_add_plan(c, &entry, &p);
 }

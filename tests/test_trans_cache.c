@@ -192,6 +192,42 @@ int main(void) {
         hv_trans_cache_free(&cc);
     }
 
+    /* One-page anchors: a mapping's anchor is its single 16 KB page, so entry_iv is the in-page
+       offset for every page's plans at that offset. The content key carries a fingerprint of the
+       first words, so 160 different code pages at one offset each stay findable (without it the
+       oldest past the chain cap of 128 were lost) and a page not cached misses at once. */
+    {
+        enum { NP = 160 };
+        HvTransCache pc;
+        CHECK(hv_trans_cache_init(&pc, NP + 16, 1 << 20) == 0);
+        HvTransCachePlan q = sample_plan();
+        static uint32_t code[NP][5];
+        for (int i = 0; i < NP; i++) {
+            code[i][0] = 0x90000000u + (uint32_t)i;
+            code[i][1] = 0x14000002u;
+            code[i][2] = 0x35000015u;
+            code[i][3] = 0x91000007u;
+            code[i][4] = 0x14000001u;
+            HvTransCacheEntry x = { .va = 0x1000000ull + (uint64_t)i * 0x4000 + 0x100,
+                                    .pa = 0x2000000ull + (uint64_t)i * 0x4000 + 0x100,
+                                    .flags = 1, .ninsns = 5, .hash = hv_trans_cache_hash(code[i], sizeof code[i]),
+                                    .anchor = 0x1000000ull + (uint64_t)i * 0x4000 };
+            hv_trans_cache_entry_set_fp(&x, hv_trans_cache_code_fp(code[i], 4));
+            CHECK(hv_trans_cache_add_plan(&pc, &x, &q) == 0);
+        }
+        uint32_t n = 0;
+        for (int i = 0; i < NP; i++) {
+            uint64_t va = 0x1000000ull + (uint64_t)i * 0x4000 + 0x100;
+            uint64_t anchor = 0x1000000ull + (uint64_t)i * 0x4000;
+            CHECK(hv_trans_cache_find_content(&pc, va, 1, code[i], 5, &n, anchor, NULL) == i && n == 5);
+        }
+        uint32_t fresh[5] = { 0x9f000000u, 0x14000002u, 0x35000015u, 0x91000007u, 0x14000001u };
+        CHECK(hv_trans_cache_find_content(&pc, 0x1000000ull + (uint64_t)NP * 0x4000 + 0x100, 1, fresh, 5, &n,
+                                          0x1000000ull + (uint64_t)NP * 0x4000, NULL) == -1);
+        CHECK(hv_trans_cache_code_fp(NULL, 0) != 0 && hv_trans_cache_code_fp(code[0], 4) != 0);
+        hv_trans_cache_free(&pc);
+    }
+
     /* a file from another emitter is refused whole */
     HvTransCache c3;
     memset(&c3, 0, sizeof c3);
@@ -805,6 +841,51 @@ int main(void) {
             hv_trans_cache_free(&g);
             remove(gated_file);
         }
+        /* one-page anchors in the spill: 100 plans of different code pages at the same in-page
+           offset share the invariant key; the fingerprint in the directory key keeps each in its
+           own probe window instead of evicting the others out of the 64-slot one. */
+        {
+            static char fpfile[280], fpspill[296];
+            snprintf(fpfile, sizeof fpfile, "%shenge-trans-cache-test-fp", fixture_root());
+            snprintf(fpspill, sizeof fpspill, "%s.spill", fpfile);
+            remove(fpspill);
+            HvTransCache fs;
+            CHECK(hv_trans_cache_init(&fs, 4, 4096) == 0);
+            fs.fingerprint = hv_trans_cache_fingerprint(NULL, 0, "spill", 5);
+            CHECK(hv_trans_cache_spill(&fs, fpfile, 8) == 0);
+            HvTransCachePlan q = sample_plan();
+            enum { SFN = 100 };
+            static uint32_t sc[SFN][5];
+            for (int i = 0; i < SFN; i++) {
+                sc[i][0] = 0x91000000u + (uint32_t)i;
+                sc[i][1] = 0x14000002u;
+                sc[i][2] = 0x35000015u;
+                sc[i][3] = 0x91000007u;
+                sc[i][4] = 0x14000001u;
+                HvTransCacheEntry x = { .va = 0x3000000ull + (uint64_t)i * 0x4000 + 0x80,
+                                        .pa = 0x4000000ull + (uint64_t)i * 0x4000 + 0x80,
+                                        .flags = 1, .ninsns = 5, .hash = hv_trans_cache_hash(sc[i], sizeof sc[i]),
+                                        .anchor = 0x3000000ull + (uint64_t)i * 0x4000 };
+                hv_trans_cache_entry_set_fp(&x, hv_trans_cache_code_fp(sc[i], 4));
+                CHECK(hv_trans_cache_spill_put(&fs, &x, &q) == 0);
+            }
+            for (int i = 0; i < SFN; i++) {
+                HvTransCachePlan out;
+                uint32_t nn = 0;
+                uint64_t fpa = 0;
+                uint64_t va = 0x3000000ull + (uint64_t)i * 0x4000 + 0x80;
+                uint64_t anchor = 0x3000000ull + (uint64_t)i * 0x4000;
+                CHECK(hv_trans_cache_spill_replay_content(&fs, va, 1, sc[i], 5, &out, &nn, &fpa, anchor) == 0 && nn == 5);
+                CHECK(fpa == 0x4000000ull + (uint64_t)i * 0x4000 + 0x80);
+            }
+            HvTransCachePlan out;
+            uint32_t nn = 0;
+            uint32_t absent[5] = { 0x91999999u, 0x14000002u, 0x35000015u, 0x91000007u, 0x14000001u };
+            CHECK(hv_trans_cache_spill_replay_content(&fs, 0x3000000ull + 0x80, 1, absent, 5, &out, &nn, NULL,
+                                                       0x3000000ull) == -1);
+            hv_trans_cache_free(&fs);
+            remove(fpspill);
+        }
         for (int i = 0; i < 3; i++) {
             /* the two in the table came back: worth keeping when they go */
             if (i == 2) for (size_t k = 0; k < s.count; k++) hv_trans_cache_set_used(&s, k, 1);
@@ -1091,7 +1172,7 @@ int main(void) {
         hv_trans_cache_free(&back);
     }
 
-    /* rec[37] carries "something replayed it" across a boot, so a warm boot's first eviction does not
+    /* the top bit of the record's plan_len carries "something replayed it" across a boot, so a warm boot's first eviction does not
        throw away what the last one proved worth keeping ... */
     {
         HvTransCache keep, warm;

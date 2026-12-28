@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 26u
+#define HV_TRANS_CACHE_VERSION 27u
 /* A site whose slot field is this is not a chainable exit: it is a page unit's direct branch (HV_UNIT),
    linking one block of a page unit to another by a plain B; placement's unit linker patches its word,
    and its cold fallback (which the emitted words carry) exits to the target if the link is never made.
@@ -119,11 +119,15 @@
    the marker for slot 0. Version 26 follows put_call taking its return-table slot from the
    guest return address in a register instead of baking the recording boot's VA into the
    words: a version 25 plan replayed at a slid user VA keeps writing its return entry to the
-   old slot while put_return looks in the new one, and every return misses.
+   old slot while put_return looks in the new one, and every return misses. Version 27 follows
+   the entries carrying a 24-bit fingerprint of their first instructions (record bytes 37..39;
+   the used bit moves to the top bit of plan_len) and the content and spill keys including it:
+   a version 26 file's entries carry no fingerprint and its content-address chains mix every
+   one-page anchored mapping at the same in-page offset.
    hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses
    the file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-26"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-27"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in
@@ -218,15 +222,41 @@ typedef struct HvTransCacheEntry {
     uint32_t plan_off;   /* into the arena; plan_len 0: metadata only, nothing to replay */
     uint32_t plan_len;
     uint8_t  ninsns;
+    /* A 24-bit fingerprint of the block's first instructions (hv_trans_cache_code_fp), 0 for a
+       plan added without code bytes. A user mapping anchored to a single 16 KB page -- the common
+       case when the guest pages file-backed code in and out, so a descent meets a hole just below
+       almost every page -- makes the invariant va - anchor just the offset inside the page, so
+       plans of every code page at that offset share one content key. The fingerprint splits that
+       chain (and the spill directory's) so a lookup probes the plan's own place instead of
+       walking up to 128 plans of other pages for a miss. */
+    uint8_t  fp[3];
     /* The text anchor of the boot that recorded it -- where the guest's kernel image sat when the
        plan was made (the verified vmm-present handler, found every boot), 0 when none was known yet
-       or the block sits outside the slid image (user code, iBoot: addresses that do not move with
-       the kernel's slide). The guest slides its image by a new offset every boot, and this is what
-       turns a plan's guest addresses into the current boot's: the lookup keys and the placement both
-       work in the invariant va - anchor, which is the same value every boot computes for the same
-       block. */
+       or the block sits outside the slid image. The guest slides its image by a new offset every
+       boot, and this is what turns a plan's guest addresses into the current boot's: the lookup
+       keys and the placement both work in the invariant va - anchor, which is the same value every
+       boot computes for the same block. */
     uint64_t anchor;
 } HvTransCacheEntry;
+_Static_assert(sizeof(HvTransCacheEntry) == 48 && offsetof(HvTransCacheEntry, anchor) == 40, "entry layout");
+
+static inline uint32_t hv_trans_cache_entry_fp(const HvTransCacheEntry *e) {
+    return (uint32_t)e->fp[0] | (uint32_t)e->fp[1] << 8 | (uint32_t)e->fp[2] << 16;
+}
+
+static inline void hv_trans_cache_entry_set_fp(HvTransCacheEntry *e, uint32_t fp) {
+    fp &= 0xffffffu;
+    e->fp[0] = (uint8_t)fp;
+    e->fp[1] = (uint8_t)(fp >> 8);
+    e->fp[2] = (uint8_t)(fp >> 16);
+}
+
+/* A quick, never-zero fingerprint of the first up to four guest instructions readable at code
+   (avail words are readable from it, up to the end of the page the lookup or translation holds).
+   Both sides of the content and spill lookups compute it from the same words of the same page,
+   so the key a plan is filed under is the key its bytes are looked up with; a caller with no
+   bytes to read passes 0, which keeps the old fingerprint-less key. */
+uint32_t hv_trans_cache_code_fp(const uint32_t *code, uint32_t avail);
 
 /* One block's translation, as a view into the arena: nothing is copied to read it. */
 typedef struct HvTransCachePlan {
@@ -244,7 +274,8 @@ typedef struct HvTransCache {
     HvTransCacheEntry *entries;
     size_t capacity;   /* allocated entries */
     size_t count;      /* entries in use */
-    /* Something asked for entry i's bytes again: in the boot that wrote the file (record byte 37),
+    /* Something asked for entry i's bytes again: in the boot that wrote the file (the top bit of the
+       record's plan_len field),
        or in this one since the last turn-over (make_room_locked spends the marks it honoured). It is
        what makes room keeps and what it drops first, and it crosses a boot so a warm boot's first
        eviction does not throw away its first boot's first plans. Kept out of the entry itself: a
@@ -295,7 +326,7 @@ typedef struct HvTransCache {
     size_t index_size; /* a power of two, 0 when not built */
     size_t index_next_size; /* capacity of content_next (its length follows capacity/count) */
     /* The content-addressed view: one table slot per exact block key (the invariant VA, which
-       space it is in and flags), holding the head of that key's chain of plans (entry number +
+       space it is in, flags and the first words' 24-bit fingerprint), holding the head of that key's chain of plans (entry number +
        1), and content_next: the rest of the chain for each entry (0 at the end). It is keyed by
        the block's own VA rather than its 16 KB page: a lookup for a block that is not cached
        used to walk every other plan of the page (up to 128 entries of the entries array under
@@ -306,6 +337,7 @@ typedef struct HvTransCache {
     uint32_t *content;
     size_t content_size;
     uint32_t *content_next;   /* per entry: next plan of the same page, entry number + 1 or 0 */
+    int content_legacy;       /* some entry has fp 0 (added without code bytes): lookups also probe that space */
     /* The arena already holds plans worth keeping: a file that covered at least half the arena gave
        them, or it has turned over this boot (making room has run). A cache that is not warm has
        nothing to defend, so record_plan records every block. A warm cache admits first-seen plans
@@ -371,8 +403,8 @@ void hv_trans_cache_reset(HvTransCache *c);
 /* Append one metadata-only entry. Returns 0 on success, -1 when full. */
 int hv_trans_cache_add(HvTransCache *c, const HvTransCacheEntry *e);
 
-/* The replay path's mark: entry i was asked for since the last turn-over (record byte 37 in the
-   file). The caller holds c->lock (replay_fill runs under hv_translate_replay's hold); the tests
+/* The replay path's mark: entry i was asked for since the last turn-over (the top bit of the
+   record's plan_len field in the file). The caller holds c->lock (replay_fill runs under hv_translate_replay's hold); the tests
    call it single-threaded. Out-of-range indices are ignored. */
 void hv_trans_cache_set_used(HvTransCache *c, size_t i, int used);
 int hv_trans_cache_used(const HvTransCache *c, size_t i);

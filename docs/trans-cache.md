@@ -119,8 +119,14 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 25, which lets a site's slot field carry `HV_TC_SITE_UNIT` for a page
-unit's direct branch, whose word is a B to its cold fallback rather than a chainable exit's stub.
+The format is at version 27, whose entries carry a 24-bit fingerprint of the block's first words
+(record bytes 37..39; the `used` mark moves to the top bit of `plan_len`), and whose content and
+spill keys include it: a one-page user anchor makes a block's invariant just its in-page offset, so
+plans of every code page at that offset share one key, and without the fingerprint the content
+chains and spill probe windows filled with them. Version 26 followed `put_call` taking its
+return-table slot from the runtime return address; version 25 let a site's slot field carry
+`HV_TC_SITE_UNIT` for a page unit's direct branch, whose word is a B to its cold fallback rather
+than a chainable exit's stub.
 Version 24 followed the indirect-branch cache going from two ways in 131072 sets to eight ways in
 32768 (the inline set-index width and shift change in every indirect branch and xjump) and the
 compact plan records -- a 16-byte header with 16-bit counts, 6-byte links and 24-byte exits, so a
@@ -189,9 +195,13 @@ a byte at a time was a serial chain of 512 multiply-and-xor rounds for an ordina
 over, before the decoder had started.
 
 The content index is per **exact block key** -- the invariant VA (the block's VA less its boot's
-anchor, or its raw VA for a plan with none), which of the two spaces it is in, and its flags -- not per
+anchor, or its raw VA for a plan with none), which of the two spaces it is in, its flags and a
+24-bit fingerprint of the block's first up to four words (`hv_trans_cache_code_fp`) -- not per
 guest page: one probe names that key's slot in the table, and the slot heads a chain of the key's plans
-(`content_next`, usually one), walked newest first. Looking up a block that is not cached used to
+(`content_next`, usually one), walked newest first. The fingerprint keeps plans of different code
+pages from sharing a chain when a one-page anchor reduces their invariant to the in-page offset;
+entries filed without one (0) keep the old key and lookups fall back to it. Looking up a block
+that is not cached used to
 walk every other plan of its 16 KB page (up to 128 entries of the entries array, under the cache
 lock), which on the 2026-12-27 warm macOS 27 boot made translation and lock waits 5-10x slower than
 the emitting itself; a block that is absent now costs one probe and one compare. The walk is bounded
@@ -282,8 +292,8 @@ milliseconds. The used marks are a bitmap over entries (`used_bits`) rather than
 entry, so clearing them is one small `memset` and the surviving entries are moved with `memmove`:
 the 2026-12-26 log (build `dc64c73b77bf`, 3.07M plans loaded) had one turn-over spend 447 ms in
 that `free` phase over the 3.4M-entry table, mostly touching every line to clear a byte and copy
-entries one at a time. The file layout is unchanged: record byte 37 still carries the mark, read
-into the bitmap at load and written back from it on a dump.
+entries one at a time. The used mark rides the top bit of the record's `plan_len` field (the three
+bytes after `ninsns` hold the fingerprint), read into the bitmap at load and written back from it on a dump.
 
 It has to be this way on a device. Compacting the arena was the largest stall in the engine: the log
 of 2026-12-23 (iPad Pro M4, `henge.log`) has eight turn-overs of `1175` to `8746 ms`, every one of
@@ -364,8 +374,8 @@ for again after the gate closes is admitted to the arena as one that came back i
 for a third sighting. Once the
 arena is full making room prefers plans not replayed this boot.
 
-What making room keeps across a boot, it knows from one bit. Each entry's record has a byte for "something
-replayed this plan in the boot that wrote it" (record byte 37), and a load reads it back into the
+What making room keeps across a boot, it knows from one bit. Each entry's record has a bit for "something
+replayed this plan in the boot that wrote it" (the top bit of `plan_len`), and a load reads it back into the
 `used_bits` bitmap. Before
 that the loaded cache was dropped by insertion order: the eviction's first pass is "the oldest plan nothing
 replayed since the last turn-over", and at a warm boot's first eviction nothing has been replayed yet, so
@@ -384,7 +394,8 @@ the engine's own default is 256 MB, and `0` turns it off) instead
 of being lost, and a replay that misses the arena asks that file before it decodes anything. The file
 is a mapped ring: a page of header, a directory of 16-byte slots and a region of records. A record is
 the entry's key and hash, its length and the plan blob exactly as the arena holds it; the directory
-holds the (VA, flags) key's low 32 bits, the record's offset and the stamp it was written with. The
+holds the (VA, flags, fingerprint) key's low 32 bits, the record's offset, the stamp it was written
+with and the fingerprint (its fourth word; 0 for records filed before fingerprints). The
 physical page is checked only by the exact lookup; the content lookup keeps the same VA and bytes
 and lets the page move, but only a plan with no RAM pointer is accepted from it. Each plan is
 written once, when the arena drops it or skips it, and nothing is read at start-up.
@@ -462,8 +473,8 @@ arena is full, a turn-over after a load keeping every plan and the index naming 
 file being replaced whole, a mapped load whose plans still read back, plans
 written grouped by page, recording into a mapped cache, a file smaller than the configured arena
 (all of it and none of it, including growing past its mapped pages into the anonymous tail), the
-content-addressed lookup in the arena and the spill (now one run per
-guest page), a spill hit being promoted into the arena (and the same key twice not being a second
+content-addressed lookup in the arena and the spill (including many one-page anchored plans at one
+in-page offset staying separately findable), a spill hit being promoted into the arena (and the same key twice not being a second
 copy), the `used` mark crossing a boot and being what making room keeps first, the hash memo, the
 release giving back what is owed from its low end (with `HV_SPILL_RELEASE_MB=0`), the arena's
 turn-over gate (arena bytes and the entry-table count), the cold budget (`spill_full`, and a put past

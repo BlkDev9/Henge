@@ -525,13 +525,25 @@ void hv_trans_cache_reset(HvTransCache *c) {
     c->loaded_plans = 0;
     c->loaded_bytes = 0;
     c->anchor = 0; /* and no slide is known: the next boot's own lands when its kernel does */
+    c->content_legacy = 0;
 }
 
 static uint64_t key_of(uint64_t va, uint64_t pa, uint32_t flags);
 static uint64_t entry_iv(const HvTransCacheEntry *e);
 
+/* The content table's key for a block: the invariant VA, which space it is in (anchored or not),
+   flags, and the 24-bit fingerprint of the block's first instructions. A user mapping anchored to
+   a single 16 KB page makes va - anchor just the in-page offset, so without the fingerprint every
+   code page's plans at that offset share a key and the chain grows to the probe cap; a plan with
+   no fingerprint (0) keeps the old fingerprint-less key and lookups fall back to it. */
+static uint64_t content_key(uint64_t va, int space, uint32_t flags, uint32_t fp) {
+    uint64_t key = key_of(va, (uint64_t)(space != 0), flags);
+    if (fp) key ^= (uint64_t)fp * UINT64_C(0x9e3779b97f4a7c15);
+    return key;
+}
+
 /* The slot of the content table that names this exact block key (the invariant VA, which
-   space it is in -- anchored or not -- and flags): the first empty slot when the key has no
+   space it is in -- anchored or not -- and flags, plus the fingerprint): the first empty slot when the key has no
    slot yet, or the slot that holds it. `ctable` holds the head of each key's chain as an entry
    number + 1, and `entries` are where those heads are read from. The key is the block's own VA
    (entry_iv: va - anchor, or the raw va for a plan with no anchor), the same address a replay
@@ -539,14 +551,15 @@ static uint64_t entry_iv(const HvTransCacheEntry *e);
    other block's plan on that page (up to 128 entries, each a random line of the entries array,
    under the cache lock). `va` is already in the space the caller is filing under. */
 static size_t content_slot(const uint32_t *ctable, size_t csize, const HvTransCacheEntry *entries,
-                           uint64_t va, int space, uint32_t flags) {
+                           uint64_t va, int space, uint32_t flags, uint32_t fp) {
     size_t mask = csize - 1;
-    size_t slot = key_of(va, (uint64_t)(space != 0), flags) & mask;
+    size_t slot = content_key(va, space, flags, fp) & mask;
     for (size_t probe = 0; probe < csize; probe++) {
         uint32_t head = ctable[slot];
         if (!head) return slot;
         const HvTransCacheEntry *e = &entries[head - 1];
-        if ((e->anchor != 0) == (space != 0) && e->flags == flags && entry_iv(e) == va) return slot;
+        if ((e->anchor != 0) == (space != 0) && e->flags == flags && entry_iv(e) == va &&
+            hv_trans_cache_entry_fp(e) == fp) return slot;
         slot = (slot + 1) & mask;
     }
     return (size_t)-1;
@@ -1166,7 +1179,9 @@ static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const Hv
         while (c->index[slot]) slot = (slot + 1) & mask;
         c->index[slot] = (uint32_t)c->count;   /* entry number + 1, as the index holds them */
         /* The new plan goes to the head of its key's chain: the newest is what a replay wants first. */
-        size_t cslot = content_slot(c->content, c->content_size, c->entries, entry_iv(&x), x.anchor != 0, x.flags);
+        if (!hv_trans_cache_entry_fp(&x)) c->content_legacy = 1;
+        size_t cslot = content_slot(c->content, c->content_size, c->entries, entry_iv(&x), x.anchor != 0, x.flags,
+                                    hv_trans_cache_entry_fp(&x));
         if (cslot != (size_t)-1) {
             c->content_next[c->count - 1] = c->content[cslot];
             c->content[cslot] = (uint32_t)c->count;
@@ -1352,10 +1367,18 @@ static uint64_t spill_record_sum(const unsigned char *r, size_t len) {
 
 static size_t spill_record_len(size_t blob) { return (SPILL_REC + blob + 7u) & ~(size_t)7u; }
 
+/* The directory's 32-bit key for a block and its fingerprint: a record filed with a fingerprint
+   sits apart from the shared in-page offset its one-page anchor would give it, and one filed
+   without keeps the old fingerprint-less key (fp 0). */
+static uint32_t spill_k32(uint64_t key, uint32_t fp) {
+    if (fp) key ^= (uint64_t)fp * UINT64_C(0x9e3779b97f4a7c15);
+    return (uint32_t)(key ^ (key >> 32));
+}
+
 /* Publish a record under one key. The oldest slot in the probe window is reused when the window is
    full, so repeated writes to one key keep the newest records reachable. */
-static void spill_publish(struct HvTransSpill *s, uint64_t key, uint64_t at, uint32_t stamp) {
-    uint32_t k32 = (uint32_t)(key ^ (key >> 32));
+static void spill_publish(struct HvTransSpill *s, uint64_t key, uint32_t fp, uint64_t at, uint32_t stamp) {
+    uint32_t k32 = spill_k32(key, fp);
     uint32_t *dir = spill_dir(s);
     uint64_t mask = s->slots - 1;
     uint32_t *slot = NULL;
@@ -1368,7 +1391,7 @@ static void spill_publish(struct HvTransSpill *s, uint64_t key, uint64_t at, uin
         slot[0] = k32;
         slot[1] = (uint32_t)(at >> 3);
         slot[2] = stamp;
-        slot[3] = 0;
+        slot[3] = fp;
     }
 }
 
@@ -1395,7 +1418,7 @@ static int spill_add(HvTransCache *c, const HvTransCacheEntry *e, const unsigned
     put_u64(r + 40, e->anchor);
     memcpy(r + SPILL_REC, blob, len);
     put_u64(r + 48, spill_record_sum(r, len)); /* last: a record that reaches the disk in halves is not its plan */
-    spill_publish(s, key_of(entry_iv(e), 0, e->flags), at, stamp);
+    spill_publish(s, key_of(entry_iv(e), 0, e->flags), hv_trans_cache_entry_fp(e), at, stamp);
     /* A full probe window is not a failure: the record is in the ring, and the slot that names it
        comes with the next plan that hashes nearby. */
     s->at = at + need;
@@ -1575,52 +1598,59 @@ static int spill_find(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags,
     if (!s || !out) return -1;
     uint32_t *dir = spill_dir(s);
     uint64_t mask = s->slots - 1;
+    uint32_t fp = code ? hv_trans_cache_code_fp(code, avail) : 0;
     /* Two spaces, as the arena's index: a record appended under this boot's anchor (or with none)
        by its own VA, one from an earlier boot by the invariant. The ring keeps records of several
        boots at once, so both are probed. The invariant space's probe anchor is the caller's, as
-       the arena's index takes it (the kernel image's text anchor, or a user mapping's base). */
+       the arena's index takes it (the kernel image's text anchor, or a user mapping's base).
+       The second pass with no fingerprint finds records filed before fingerprints (q[3] 0). */
     for (int space = 0; space < 2; space++) {
         if (space && !anchor) break;
         uint64_t qva = space ? va - anchor : va;
         uint64_t key = key_of(qva, 0, flags);
-        uint32_t k32 = (uint32_t)(key ^ (key >> 32));
-        for (int probe = 0; probe < SPILL_PROBES; probe++) {
-            uint32_t *q = dir + ((k32 + (uint64_t)probe) & mask) * 4;
-            if (!q[2]) break;                     /* nothing was ever published past this slot */
-            if (q[0] != k32) continue;
-            uint64_t at = (uint64_t)q[1] << 3;
-            if (at < s->data_off || at + SPILL_REC > s->data_end) continue;
-            const unsigned char *r = s->base + at;
-            uint32_t stamp = get_u32(r + 0), ninsns = get_u32(r + 4), len = get_u32(r + 12);
-            if (stamp != q[2]) continue;              /* the ring wrote over this record */
-            if (len == 0 || len > HV_TRANS_CACHE_MAX_PLAN || at + SPILL_REC + len > s->data_end) continue;
-            uint64_t rec_anchor = get_u64(r + 40);
-            if (space ? rec_anchor == 0 : rec_anchor != 0) continue;   /* the other space's key */
-            /* A record from an earlier boot's anchor is answered here: the key probe is in the
-               invariant, so the record's VA less its own anchor is what this boot asks for at its
-               addresses, and placement moves the plan by the slide (core/translate.c use_plan). */
-            if (rec_anchor ? !(anchor && get_u64(r + 16) - rec_anchor == qva) : get_u64(r + 16) != va) continue;
-            if (get_u32(r + 8) != flags) continue;
-            if (!any_pa && get_u64(r + 24) != pa) continue;
-            /* The record's own sum: one whose header's page and blob's pages do not both belong to it is refused
-               before any of its words are read as a plan. */
-            if (get_u64(r + 48) != spill_record_sum(r, len)) continue;
-            /* The record's own key and hash are what is checked: the caller has not read a length yet, so
-               the bytes it has are hashed with the length the record claims, and must match the hash the
-               record keeps. A torn or overwritten record cannot pass both. */
-            if (code) {
-                if (ninsns == 0 || ninsns > avail || ninsns > HV_TRANS_CACHE_MAX_WORDS ||
-                    hv_trans_cache_hash(code, (size_t)ninsns * 4) != get_u64(r + 32)) continue;
-            } else if (get_u64(r + 32) != hash) continue;
-            if (parse_plan(r + SPILL_REC, len, out) != 0) continue;
-            if (found_pa) *found_pa = get_u64(r + 24);
-            if (found) {
-                *found = (HvTransCacheEntry){ .va = get_u64(r + 16), .pa = get_u64(r + 24), .hash = get_u64(r + 32),
-                                              .flags = get_u32(r + 8), .plan_len = len,
-                                              .ninsns = (uint8_t)(ninsns > UINT8_MAX ? UINT8_MAX : ninsns),
-                                              .anchor = rec_anchor };
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass && !fp) break;
+            uint32_t usefp = pass == 0 ? fp : 0;
+            uint32_t k32 = spill_k32(key, usefp);
+            for (int probe = 0; probe < SPILL_PROBES; probe++) {
+                uint32_t *q = dir + ((k32 + (uint64_t)probe) & mask) * 4;
+                if (!q[2]) break;                     /* nothing was ever published past this slot */
+                if (q[0] != k32 || q[3] != usefp) continue;
+                uint64_t at = (uint64_t)q[1] << 3;
+                if (at < s->data_off || at + SPILL_REC > s->data_end) continue;
+                const unsigned char *r = s->base + at;
+                uint32_t stamp = get_u32(r + 0), ninsns = get_u32(r + 4), len = get_u32(r + 12);
+                if (stamp != q[2]) continue;              /* the ring wrote over this record */
+                if (len == 0 || len > HV_TRANS_CACHE_MAX_PLAN || at + SPILL_REC + len > s->data_end) continue;
+                uint64_t rec_anchor = get_u64(r + 40);
+                if (space ? rec_anchor == 0 : rec_anchor != 0) continue;   /* the other space's key */
+                /* A record from an earlier boot's anchor is answered here: the key probe is in the
+                   invariant, so the record's VA less its own anchor is what this boot asks for at its
+                   addresses, and placement moves the plan by the slide (core/translate.c use_plan). */
+                if (rec_anchor ? !(anchor && get_u64(r + 16) - rec_anchor == qva) : get_u64(r + 16) != va) continue;
+                if (get_u32(r + 8) != flags) continue;
+                if (!any_pa && get_u64(r + 24) != pa) continue;
+                /* The record's own sum: one whose header's page and blob's pages do not both belong to it is refused
+                   before any of its words are read as a plan. */
+                if (get_u64(r + 48) != spill_record_sum(r, len)) continue;
+                /* The record's own key and hash are what is checked: the caller has not read a length yet, so
+                   the bytes it has are hashed with the length the record claims, and must match the hash the
+                   record keeps. A torn or overwritten record cannot pass both. */
+                if (code) {
+                    if (ninsns == 0 || ninsns > avail || ninsns > HV_TRANS_CACHE_MAX_WORDS ||
+                        hv_trans_cache_hash(code, (size_t)ninsns * 4) != get_u64(r + 32)) continue;
+                } else if (get_u64(r + 32) != hash) continue;
+                if (parse_plan(r + SPILL_REC, len, out) != 0) continue;
+                if (found_pa) *found_pa = get_u64(r + 24);
+                if (found) {
+                    *found = (HvTransCacheEntry){ .va = get_u64(r + 16), .pa = get_u64(r + 24), .hash = get_u64(r + 32),
+                                                  .flags = get_u32(r + 8), .plan_len = len,
+                                                  .ninsns = (uint8_t)(ninsns > UINT8_MAX ? UINT8_MAX : ninsns),
+                                                  .anchor = rec_anchor };
+                    hv_trans_cache_entry_set_fp(found, usefp);
+                }
+                return (int)ninsns;
             }
-            return (int)ninsns;
         }
     }
     return -1;
@@ -1811,6 +1841,7 @@ int hv_trans_cache_index(HvTransCache *c) {
         c->index_size = 0;
         c->content_size = 0;
         c->index_next_size = 0;
+        c->content_legacy = 0;
         return 0;
     }
     /* Sized for the whole entry table, not for the entries in it now: growing it again at every power
@@ -1852,17 +1883,62 @@ int hv_trans_cache_index(HvTransCache *c) {
         return -1;
     }
     size_t mask = size - 1;
+    c->content_legacy = 0;
     for (size_t i = 0; i < c->count; i++) {
         const HvTransCacheEntry *e = &c->entries[i];
         size_t at = key_of(entry_iv(e), e->pa, e->flags) & mask;
         while (c->index[at]) at = (at + 1) & mask;   /* metadata-only entries are added once per (va, pa, flags) */
         c->index[at] = (uint32_t)i + 1u;
-        size_t cat = content_slot(c->content, size, c->entries, entry_iv(e), e->anchor != 0, e->flags);
+        uint32_t fp = hv_trans_cache_entry_fp(e);
+        if (!fp) c->content_legacy = 1;
+        size_t cat = content_slot(c->content, size, c->entries, entry_iv(e), e->anchor != 0, e->flags, fp);
         if (cat == (size_t)-1) return -1;
         c->content_next[i] = c->content[cat];
         c->content[cat] = (uint32_t)i + 1u;
     }
     return 0;
+}
+
+/* Walk one fingerprint's key space (space 0 raw, space 1 invariant): the slot names that key's
+   chain of plans, whose newest few are hashed at their own length until one matches the bytes. */
+static int content_find_fp(const HvTransCache *c, uint64_t va, uint32_t flags,
+                           const uint32_t *code, uint32_t avail, uint64_t anchor, uint32_t fp,
+                           uint32_t *ninsns, uint64_t *matched) {
+    size_t mask = c->content_size - 1;
+    /* Two spaces, as the index: a plan filed under this boot's space by its own address, one
+       from an earlier boot by the invariant address. The chain a slot names is entirely in one
+       space; the other space is still asked after this one comes up empty. The invariant
+       space's probe anchor is the caller's (the kernel image's text anchor, or a user
+       mapping's base for this boot); the slide a replay moves the plan by is anchor less the
+       entry's own. */
+    for (int space = 0; space < 2; space++) {
+        if (space && !anchor) return -1;
+        uint64_t qva = space ? va - anchor : va;
+        size_t slot = content_key(qva, space, flags, fp) & mask;
+        for (size_t probe = 0; probe < c->content_size; probe++) {
+            uint32_t head = c->content[slot];
+            if (!head) break;
+            const HvTransCacheEntry *e = &c->entries[head - 1];
+            if ((e->anchor != 0) == (space != 0) && e->flags == flags && entry_iv(e) == qva &&
+                hv_trans_cache_entry_fp(e) == fp) {
+                for (uint32_t walk = 0; walk < HV_TC_PAGE_PROBES && head; walk++) {
+                    const HvTransCacheEntry *x = &c->entries[head - 1];
+                    if ((x->anchor != 0) == (space != 0) && x->flags == flags && entry_iv(x) == qva &&
+                        hv_trans_cache_entry_fp(x) == fp &&
+                        x->plan_len && x->ninsns && x->ninsns <= avail &&
+                        hv_trans_cache_hash(code, (size_t)x->ninsns * 4) == x->hash) {
+                        if (ninsns) *ninsns = x->ninsns;
+                        if (matched) *matched = space ? anchor : 0;
+                        return (int)(head - 1);
+                    }
+                    head = c->content_next[head - 1];
+                }
+                break;   /* the chain answered for its key; the other space may hold it too */
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    return -1;
 }
 
 /* The content-addressed lookup, by the block's exact VA and flags (the same key the index uses
@@ -1877,39 +1953,12 @@ int hv_trans_cache_find_content(const HvTransCache *c, uint64_t va, uint32_t fla
                                 uint64_t anchor, uint64_t *matched) {
     if (!c || !c->entries || !code || avail == 0) return -1;
     if (c->content && c->content_size && c->content_next) {
-        size_t mask = c->content_size - 1;
-        /* Two spaces, as the index: a plan filed under this boot's space by its own address, one
-           from an earlier boot by the invariant address. The chain a slot names is entirely in one
-           space; the other space is still asked after this one comes up empty. The invariant
-           space's probe anchor is the caller's (the kernel image's text anchor, or a user
-           mapping's base for this boot); the slide a replay moves the plan by is anchor less the
-           entry's own. */
-        for (int space = 0; space < 2; space++) {
-            if (space && !anchor) return -1;
-            uint64_t qva = space ? va - anchor : va;
-            size_t slot = key_of(qva, (uint64_t)space, flags) & mask;
-            for (size_t probe = 0; probe < c->content_size; probe++) {
-                uint32_t head = c->content[slot];
-                if (!head) break;
-                const HvTransCacheEntry *e = &c->entries[head - 1];
-                if ((e->anchor != 0) == (space != 0) && e->flags == flags && entry_iv(e) == qva) {
-                    for (uint32_t walk = 0; walk < HV_TC_PAGE_PROBES && head; walk++) {
-                        const HvTransCacheEntry *x = &c->entries[head - 1];
-                        if ((x->anchor != 0) == (space != 0) && x->flags == flags && entry_iv(x) == qva &&
-                            x->plan_len && x->ninsns && x->ninsns <= avail &&
-                            hv_trans_cache_hash(code, (size_t)x->ninsns * 4) == x->hash) {
-                            if (ninsns) *ninsns = x->ninsns;
-                            if (matched) *matched = space ? anchor : 0;
-                            return (int)(head - 1);
-                        }
-                        head = c->content_next[head - 1];
-                    }
-                    break;   /* the chain answered for its key; the other space may hold it too */
-                }
-                slot = (slot + 1) & mask;
-            }
-        }
-        return -1;
+        uint32_t fp = hv_trans_cache_code_fp(code, avail);
+        int hit = content_find_fp(c, va, flags, code, avail, anchor, fp, ninsns, matched);
+        /* Entries filed without a fingerprint (tests, metadata) live under the old key. */
+        if (hit < 0 && fp && c->content_legacy)
+            hit = content_find_fp(c, va, flags, code, avail, anchor, 0, ninsns, matched);
+        return hit;
     }
     for (size_t i = 0; i < c->count; i++) {   /* no index (an allocation failure): the same rule, slower */
         const HvTransCacheEntry *e = &c->entries[i];
@@ -1971,6 +2020,24 @@ uint64_t hv_trans_cache_hash(const void *bytes, size_t len) {
     memo_len = len;
     memo_val = h;
     return h;
+}
+
+/* Quick fingerprint of up to four guest instructions (avail words readable at code): a 24-bit
+   never-zero mix, the same for the recording and replay sides because both read the same page's
+   words. It is part of the content and spill keys so plans of different code pages at the same
+   in-page offset (one-page anchors) no longer share a chain or directory cluster. */
+uint32_t hv_trans_cache_code_fp(const uint32_t *code, uint32_t avail) {
+    if (!code || !avail) return 1;
+    uint32_t n = avail < 4 ? avail : 4;
+    uint64_t h = UINT64_C(0x9e3779b97f4a7c15);
+    for (uint32_t i = 0; i < n; i++) {
+        h ^= (uint64_t)code[i] + UINT64_C(0x9e3779b9) + (h << 6) + (h >> 2);
+        h *= UINT64_C(0x100000001b3);
+        h ^= h >> 29;
+    }
+    h ^= h >> 32;
+    uint32_t fp = (uint32_t)h & 0xffffffu;
+    return fp ? fp : 1;
 }
 
 uint64_t hv_trans_cache_fingerprint(const int *knobs, size_t nknobs, const void *extra, size_t extralen) {
@@ -2095,14 +2162,20 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
         put_u64(rec + 16, e->hash);
         put_u32(rec + 24, e->flags);
         put_u32(rec + 28, file_off[i]);
-        put_u32(rec + 32, e->plan_len);
+        put_u32(rec + 32, e->plan_len | (used[i] ? 0x80000000u : 0u));
         rec[36] = e->ninsns;
         /* The one bit of this boot's bookkeeping that earns its place in the file: a plan something
            replayed here is one making room must not drop first on the next boot. Without it a loaded
            cache is dropped by insertion order -- its first boot's oldest plans, which are exactly the
            ones a boot runs first and so exactly the ones worth keeping -- because the eviction's first
-           pass ("the oldest plan nothing replayed this boot") finds nothing replayed yet. */
-        rec[37] = (unsigned char)(used[i] ? 1 : 0);
+           pass ("the oldest plan nothing replayed this boot") finds nothing replayed yet. It rides
+           the top bit of plan_len so the three bytes after ninsns can carry the fingerprint. */
+        {
+            uint32_t fp = hv_trans_cache_entry_fp(e);
+            rec[37] = (unsigned char)fp;
+            rec[38] = (unsigned char)(fp >> 8);
+            rec[39] = (unsigned char)(fp >> 16);
+        }
         /* The anchor the plan's addresses are stated in: the boot that recorded it. A plan under no
            anchor (recorded before this boot's was known, or outside the slid image) carries 0 and is
            answered only by a boot whose addresses are the same. */
@@ -2244,9 +2317,13 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
         e->hash = get_u64(rec + 16);
         e->flags = get_u32(rec + 24);
         e->plan_off = get_u32(rec + 28);
-        e->plan_len = get_u32(rec + 32);
+        {
+            uint32_t plen = get_u32(rec + 32);
+            e->plan_len = plen & 0x7fffffffu;
+            hv_trans_cache_set_used(&n, i, (plen >> 31) & 1u); /* what came back in the boot that wrote the file */
+        }
         e->ninsns = rec[36];
-        hv_trans_cache_set_used(&n, i, rec[37] & 1u); /* what came back in the boot that wrote the file */
+        hv_trans_cache_entry_set_fp(e, (uint32_t)rec[37] | (uint32_t)rec[38] << 8 | (uint32_t)rec[39] << 16);
         e->anchor = get_u64(rec + 40);
         if (e->plan_len == 0) continue;
         if (e->plan_len > HV_TRANS_CACHE_MAX_PLAN || (size_t)e->plan_off + e->plan_len > arena_len) {
@@ -2381,6 +2458,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     c->content_size = n.content_size;
     c->content_next = n.content_next;
     c->index_next_size = n.index_next_size;
+    c->content_legacy = n.content_legacy;
     c->fingerprint = n.fingerprint;
     c->loaded_plans = n.count;
     c->loaded_bytes = n.arena_live;

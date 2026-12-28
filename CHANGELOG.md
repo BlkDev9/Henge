@@ -6,6 +6,56 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Content and spill keys carry a fingerprint of the block's first words, so one-page anchors no longer collapse every code page into one chain
+- The 2026-12-28 log after `418061e` (build `0.3.5 (101) 418061e`, iPad16,3 iPadOS 27.3, macOS 15
+  guest Mac14,2, 4 CPUs, 2048 MB RAM, 768 MB JIT, `HV_PIN_MB=512`, `HV_TRANS_CACHE_SPILL_MB=512`,
+  `HV_STATS=1`, with `HV_UNIT=1`, `HV_REVIVE=1`, `HV_ANCHORS=1`, `HV_PRECACHE=1`, `HV_QOS=ui`,
+  `HV_EFFICIENCY=off`) has three guest sessions. The cold session A reaches the login screen in
+  15.1 s; warm session B loads 4,466,875 plans / 1509.5 MB (stopped by the host at 22 s); warm
+  session C loads 4,507,097 plans / 1524.7 MB and takes 33.4 s -- twice as slow as the cold boot.
+  The previous TLBI/sync fix holds (`every address space's cached targets` near 0-74/s vs
+  1000-4170/s, `tlbi acks` mostly 1-13%), but translation and its lock are still saturated:
+  idle desktop translation runs at 20-100K blocks/s with `translate_ticks` 100-250% of wall time
+  and `cpu thread ran` 8-50%; `translation lock` shows `invalidate` held 21-36% and waited 49-84%
+  (waits up to 105.3% at t=35); at t=102 session C has `key hits 1427/s (bad 13/s), content hits
+  7700/s (misses 12575/s), from the spill 866/s`; at t=3 s `from the spill 34,523/s, content hits
+  4667/s, content misses 34,968/s`. During session C boot the gate spilled 1,091,798 plans; by
+  108 s host `phys` is 7152.1 MiB with 1039.9 MiB available before jetsam, the JIT is full
+  (`768.0 used/768.0 region`, the 512 MB pinned tier leaving a 256 MB ring) and the ring evicted
+  128 times in 60 s, dropping 3275K blocks.
+- The log has 5837 `user mapping anchored at` lines, and 5779 of them are exactly one 16 KB page
+  (the guest pages file-backed code in and out, so the descent meets a hole below almost every
+  page). A one-page anchor makes `va - anchor` the in-page offset (0..0x3fff) for every code page,
+  so `hv_trans_cache`'s content table keys `(iv, space, flags)` and the spill directory's 32-bit
+  key mix all code pages' blocks at the same offset across the whole system. Chains grow to the
+  `HV_TC_PAGE_PROBES` (128) cap, each probe walking random 48-byte entries under the cache's lock
+  on every replay miss, and the spill directory's 64-slot probe clusters for the shared keys fill
+  with overwritten/lost records whose scans still read and sum many records from the 512 MB
+  mapping. This arrived with anchors (`3619a38`, Dec 27); the Dec 24 builds (`9448da7`/`75545c1`)
+  had no anchors and keyed content lookups by exact raw VA, which is why they were much faster.
+- `core/trans_cache.h`/`.c`: `HvTransCacheEntry` gains a 24-bit fingerprint `fp[3]` in its existing
+  padding bytes (the struct stays 48 bytes, asserted), computed by `hv_trans_cache_code_fp` from
+  the first up to four guest instruction words and never zero. `record_plan` (`core/translate.c`)
+  fills it from the block's physical page words the replay lookup will see. The content table key
+  and chain probe include it, and the spill directory mixes it into `key32` and keeps it in the
+  slot's fourth word (previously unused). Entries or records without a fingerprint (0, e.g.
+  metadata and tests) keep the old key and lookups fall back to it (`content_legacy` and a second
+  spill probe pass with fp 0), so a promoted spill record carries its fingerprint into the arena.
+  The trans-cache file format becomes version 27 (`henge-trans-27`): record bytes 37..39 hold the
+  fingerprint and the `used` mark moves to the top bit of `plan_len` (record word at offset 32);
+  the spill container keeps version 4 with q[3] holding the fingerprint. A version 26 file is
+  refused, so the first boot on this build is cold.
+- `tests/test_trans_cache.c`: a 160-plan one-page-anchor case (all at one in-page offset, distinct
+  fingerprints) checks each plan is found and an uncached page misses (the old key lost the oldest
+  past 128); a 100-record one-page-anchor spill case checks every record is still found in its own
+  probe window; the existing fingerprint-0 spill/content tests cover the legacy fallback. Verified
+  on the build Mac: `test_trans_cache` (0 failures), `test_mmu` (489 checks), `test_jit` (12
+  programs x 2 seeds, 360 blocks), `test_boot27` (45 checks), `test_mem` (12 programs x 4 modes +
+  mmio), `test_exc` (110 checks), `test_workload` (16 checks), `test_operands` (36 cases),
+  `test_classify` (43 cases) and `make ios-sim-lib IOS_STUBS=1` all pass/build. Not booted in a
+  guest: the next log should show content misses and `from the spill` scans far lower,
+  `translate_ticks` and `translation lock` waits down, and a warm boot nearer the 15 s cold one.
+
 ### An all-address-space TLBI bumps one global return generation, so it is no longer posted to every other CPU
 - The 2026-12-28 log after `2b283c3` (build `0.3.5 (101) 2b283c33ae64`, iPad16,3 iPadOS 27.3, macOS 27
   guest Mac17,13, 4 CPUs, 3072 MB RAM, 768 MB JIT, `HV_PIN_MB=512`, `HV_TRANS_CACHE_MB=2048`,
