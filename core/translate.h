@@ -71,7 +71,9 @@ int hv_translate_block_pins(HvMachine *m, uint64_t va, uint32_t flags);
 int hv_translate_placed_pinned(void);
 /* -- Page units (HV_UNIT). A user page's first translation translates the page's other block starts
    in the same pass (each a plain translation whose same-page exits to the unit's own starts are direct
-   links, patched when every block of the unit has been placed), and publishes them. Called from lookup()
+   links, patched when every block of the unit has been placed, to targets in the link's own JIT
+   segment only: a unit link has no slot to unchain it, so one across segments would outlive the
+   target's segment), and publishes them. Called from lookup()
    once the page just became code, with the block it just placed. Returns 0 when the pass ran, -1 when
    it did not (already attempted for this generation and flags, or no page bytes). */
 int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags, uint64_t gen, HvBlock *first);

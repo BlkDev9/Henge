@@ -841,6 +841,102 @@ static int test_unit_page(void) {
     return bad;
 }
 
+/* HV_UNIT over a ring of two segments: a unit link is a plain B with no slot to unchain it, so the
+   unit's linker patches one only between blocks of the same JIT segment (its chunk's segment). A
+   unit that outgrows its code chunk takes its next chunk from the ring (in the app every segment
+   holds a whole number of chunks, so that boundary can be a segment's too) and its links across
+   such a boundary keep the cold fallback; when the ring takes the older segment back while the
+   newer segment's blocks stay live, a link into the recycled segment would run whatever code
+   replaced it, while the fallback exits to the dispatcher at the target. */
+static int test_unit_links_same_segment(void) {
+    static HvMachine m;
+    setenv("HV_UNIT", "1", 1);
+    int bad = hv_machine_init(&m, 64u << 10) != 0;
+    unsetenv("HV_UNIT");
+    if (bad) return 1;
+    m.evict_slice_us = 0; /* one visit: the timer must not split the test */
+    hv_jit_ring(&m.jit, 2);
+    size_t len = (size_t)(jit_programs_finish - jit_programs_begin);
+    size_t rlen = (len + 16383) & ~(size_t)16383;
+    if (!rlen) rlen = 16384;
+    uint8_t *buf = aligned_alloc(16384, rlen);   /* the victim page: every program's text */
+    uint8_t *fill = aligned_alloc(16384, 16384); /* filler: one program, its RAM without a unit table */
+    uint8_t *stack = aligned_alloc(16384, 65536);
+    if (!buf || !fill || !stack) return 1;
+    memset(buf, 0, rlen);
+    memcpy(buf, jit_programs_begin, len);
+    memset(fill, 0, 16384);
+    memcpy(fill, jit_programs_begin, len < 16384 ? len : 16384);
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)buf, rlen, buf, 1);
+    hv_knob[HV_K_UNIT] = 0; /* the filler RAM gets no page-unit table: each filler run places one block */
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)fill, 16384, fill, 1);
+    hv_knob[HV_K_UNIT] = 1;
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    static const TestProgram off[] = {TEST_PROGRAM(arith), TEST_PROGRAM(loop), TEST_PROGRAM(condbr)};
+    static const TestProgram arith_off = TEST_PROGRAM(arith);
+    TestProgram victim[3], filler = arith_off;
+    for (size_t i = 0; i < 3; i++) {
+        victim[i] = off[i];
+        victim[i].start = buf + ((const char *)off[i].start - jit_programs_begin);
+        victim[i].end = buf + ((const char *)off[i].end - jit_programs_begin);
+    }
+    filler.start = fill + ((const char *)arith_off.start - jit_programs_begin);
+    filler.end = fill + ((const char *)arith_off.end - jit_programs_begin);
+    /* Translate filler code and rebuild the victim's unit repeatedly, so chunk boundaries, units
+       and ring segment evictions come and go in every combination; every run must match native. */
+    for (int attempt = 0; attempt < 400; attempt++) {
+        for (int k = 0; k < 4; k++) {
+            hv_invalidate_code(&m, (uint64_t)(uintptr_t)fill);
+            static HvCpu init, jit;
+            memset(&init, 0, sizeof init);
+            seed_cpu(&init, 59 + attempt + k, sp);
+            if (run_jit(&m, &filler, &init, &jit, NULL)) bad++;
+        }
+        hv_invalidate_code(&m, (uint64_t)(uintptr_t)buf);
+        static HvCpu init, native, jit;
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 43, sp);
+        run_native(&off[0], &init, &native, NULL);
+        int failed = run_jit(&m, &victim[0], &init, &jit, NULL);
+        if (!failed) failed = compare_cpus(off[0].name, &native, &jit);
+        if (failed) printf("  %s in a 2-segment ring, round %d: FAIL\n", off[0].name, attempt);
+        bad += failed != 0;
+    }
+    /* The unit just built is live: turn the ring over (filler only; the victim page is not
+       invalidated), then run the page's programs again — every surviving block must still reach
+       its targets, wherever the ring has taken its segment. */
+    for (int i = 0; i < 4000; i++) {
+        hv_invalidate_code(&m, (uint64_t)(uintptr_t)fill);
+        static HvCpu init, jit;
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 67 + i, sp);
+        if (run_jit(&m, &filler, &init, &jit, NULL)) bad++;
+        if (m.stats.evictions >= 2 && i > 100) break;
+    }
+    for (size_t i = 0; i < 3; i++) {
+        static HvCpu init, native, jit;
+        memset(&init, 0, sizeof init);
+        seed_cpu(&init, 53 + i, sp);
+        run_native(&off[i], &init, &native, NULL);
+        int failed = run_jit(&m, &victim[i], &init, &jit, NULL);
+        if (!failed) failed = compare_cpus(off[i].name, &native, &jit);
+        if (failed) printf("  %s after a segment eviction: FAIL\n", off[i].name);
+        bad += failed != 0;
+    }
+    bad |= m.stats.unit_passes == 0 || m.stats.unit_links == 0 || m.stats.evictions == 0;
+    uint64_t up = m.stats.unit_passes, ul = m.stats.unit_links, ev = m.stats.evictions;
+    uint64_t sk = m.stats.unit_links_skipped;
+    hv_machine_free(&m);
+    free(buf);
+    free(fill);
+    free(stack);
+    hv_knob[HV_K_UNIT] = 0;
+    printf("page units across ring segments (%llu passes, %llu links, %llu cross-segment left on the fallback, %llu evictions): %s\n",
+           (unsigned long long)up, (unsigned long long)ul, (unsigned long long)sk, (unsigned long long)ev, bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -989,6 +1085,7 @@ int main(void) {
     }
     failed += test_pinned_tier();
     failed += test_unit_page();
+    failed += test_unit_links_same_segment();
     failed += test_knob_cache_reset();
     printf("%zu programs x 2 seeds, %d failures, %d blocks translated\n", count, failed, m.nblocks);
     return failed != 0;

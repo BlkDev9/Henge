@@ -198,6 +198,7 @@ typedef struct HvStats {
     uint64_t unit_passes;     /* page units built (HV_UNIT): a page's other block starts translated in one pass */
     uint64_t unit_blocks;     /* blocks placed by those passes */
     uint64_t unit_links;      /* unit links patched to their target block in the same pass */
+    uint64_t unit_links_skipped; /* unit links left on their fallback: the target block is in another JIT segment */
     uint64_t cache_spill;     /* of them, from the spill file: what making room dropped and kept */
     uint64_t replay_key_hits, replay_key_bad; /* direct (va,pa,flags) lookups answered / found but unusable: hash, plan parse or placement failed */
     uint64_t replay_content_hits, replay_content_miss; /* same-bytes (content) lookups that placed the block / found nothing */
@@ -450,10 +451,14 @@ enum { HV_PHASE_RUN, HV_PHASE_TRANSLATE, HV_PHASE_HELPER, HV_PHASE_SYNC, HV_PHAS
 /* User mappings' translation anchors (core/anchor.c): the base of a user mapping's contiguous run
    this boot, grown only by descents that reached it. Constants here, functions in anchor.h, so
    HvMachine can hold the registry without a cycle. */
-#define HV_MAP_ANCHORS 24              /* mappings this boot has anchored */
-#define HV_NO_ANCHORS 8                /* runs a descent gave up on */
-#define HV_ANCHOR_WALK_STEPS 65536     /* a descent's cap: 1 GiB of 16 KB pages, 8 GB of 8 MB blocks */
-#define HV_ANCHOR_SPAN_MAX (2ull << 30) /* how far above its base a block may sit and still be anchored */
+/* 24 mappings was the first cut, and the 2026-12-28 log filled all 24 in the first second and a
+   half of user land (tiny segments of the early launchd/xpc processes): nothing after them -- the
+   dyld shared cache, every app and framework -- was ever anchored, so the warm cache answered
+   almost none of the desktop's plans across boots and every block there paid the descent again. */
+#define HV_MAP_ANCHORS 2048            /* mappings this boot has anchored */
+#define HV_NO_ANCHORS 32               /* runs a descent gave up on */
+#define HV_ANCHOR_WALK_STEPS (1 << 20) /* a descent's cap: 16 GiB of 16 KB pages, 8 TiB of 8 MB blocks */
+#define HV_ANCHOR_SPAN_MAX (16ull << 30) /* how far above its base a block may sit and still be anchored */
 typedef struct HvMapAnchor {
     uint64_t base, span;               /* the confirmed extent [base, base + span) */
     uint8_t pinned;                    /* the dyld shared cache's read-only run (HV_PIN_MB: its blocks go to the pinned tier) */
@@ -517,6 +522,7 @@ typedef struct HvMachine {
        read without it on the record and lookup paths. A block is anchored when its VA falls in
        one extent; plans recorded under it replay at another boot's (or process's) addresses. */
     pthread_mutex_t anchor_mu;
+    uint64_t anchor_epoch;                 /* a fresh id each hv_anchor_init, so a thread's cached extent cannot outlive its machine */
     HvMapAnchor map_anchors[HV_MAP_ANCHORS];
     uint32_t nmap_anchors;
     HvNoAnchor no_anchors[HV_NO_ANCHORS];   /* runs the descent gave up on: blocks there record raw */

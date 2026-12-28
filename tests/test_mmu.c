@@ -683,6 +683,21 @@ int main(void) {
         if (hv_anchor_for_block(&cpu, image_text, 1) != a1)
             printf("  FAIL anchor: the kernel anchor shadowed a user mapping\n"), failures++;
         m.text_anchor = 0;
+        /* The registry holds more than the first 24 mappings of a boot: the 2026-12-28 log filled
+           that first table with early tiny segments and left the shared cache and every desktop
+           mapping unanchored. */
+        const uint64_t many = 0x0000002000000000ull;
+        for (int i = 0; i < 26; i++) {
+            uint64_t b = many + (uint64_t)i * 0x8000;
+            map(r, 14, 48, b, 3, (pa + 0x100000 + (uint64_t)i * 0x4000) | PAGE | AF | AP(1), 0);
+            checks++;
+            if (hv_anchor_for_block(&cpu, b, 1) != b)
+                printf("  FAIL anchor: mapping %d did not anchor\n", i), failures++;
+        }
+        uint64_t last = many + 25ull * 0x8000;
+        checks++;
+        if (hv_map_anchor_lookup(&m, last + 0x1000, 1) != last)
+            printf("  FAIL anchor: a mapping past the old 24-slot registry is not found\n"), failures++;
     }
 
     /* A code change unchains the exits from other pages chained into its page, and only those: each page's are a list

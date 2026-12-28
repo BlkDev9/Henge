@@ -89,10 +89,14 @@ the unit's starts is emitted as a direct B (`put_branch_exit`'s unit link: the
 `site` record's slot is the `HV_TC_SITE_UNIT` marker, with a cold fallback
 exit in the emitted words so the block is correct even before the link is made
 or when a plan is replayed outside a unit). Once all blocks are placed, the unit
-linker patches each link to the target block in the same tier and one
-instruction-cache pass covers them all. The unit's blocks carry `HV_MAKER_UNIT`
-and the pass runs once per page generation and flags (`HvRam.unit`); links that
-fall outside B's reach or to a block the unit did not place keep the fallback.
+linker patches each link to the target block only when that block is in the
+link's own JIT segment (the pinned tier included, which is never evicted), with
+one instruction-cache pass covering them all: a unit link has no slot to
+unchain it, so a link across segments would keep branching into freed code
+after the ring took the target's segment back. The unit's blocks carry
+`HV_MAKER_UNIT` and the pass runs once per page generation and flags
+(`HvRam.unit`); links that fall outside B's reach, cross into another segment,
+or go to a block the unit did not place keep the fallback.
 
 
 The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool

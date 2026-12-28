@@ -51,9 +51,11 @@ struct libusb_device {
 struct libusb_device_handle {
     struct libusb_device *dev;
     int config;
+    void *ctx; /* the libusb_context whose handle_events runs this handle's callbacks */
 };
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_pipe[2] = {-1, -1};
 static struct libusb_device *g_dev; /* the current connection's device, or NULL */
 static uint8_t g_next_address = 1;
 static uint8_t g_outstanding[32];   /* IN requests the guest still holds, per endpoint index */
@@ -105,20 +107,126 @@ typedef struct Hotplug {
     int handle, events;
     libusb_hotplug_callback_fn cb;
     void *user;
+    void *ctx; /* the libusb_context it was registered on */
     struct Hotplug *next;
 } Hotplug;
 static Hotplug *g_hotplug;
 static int g_hotplug_next = 1;
 static pthread_mutex_t g_cb_mu = PTHREAD_MUTEX_INITIALIZER; /* callbacks run one at a time */
+/* The context whose callbacks this thread may run: NULL for usbmuxd and the default
+   libusb API, the pointer libusb_init returned for libirecovery. Two libraries share
+   this one stand-in for the device port (usbmuxd and idevicerestore's libirecovery),
+   and each expects transfer completions only from the handle_events call its own
+   thread makes: another thread invoking usbmuxd's callbacks raced its main loop. */
+static __thread void *tls_ctx;
+
+typedef struct HpEvent {
+    int handle, event;
+    libusb_hotplug_callback_fn cb;
+    void *user, *ctx;
+    struct libusb_device *d;
+    struct HpEvent *next;
+} HpEvent;
+static HpEvent *g_hp_head, *g_hp_tail;
+static pthread_mutex_t g_hp_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void dev_ref(struct libusb_device *d) {
+    pthread_mutex_lock(&g_mu);
+    d->refs++;
+    pthread_mutex_unlock(&g_mu);
+}
 
 static void fire(struct libusb_device *d, int event) {
-    Hotplug *list[16];
+    struct {
+        int handle;
+        libusb_hotplug_callback_fn cb;
+        void *user, *ctx;
+    } list[16];
     int n = 0;
     pthread_mutex_lock(&g_mu);
     for (Hotplug *h = g_hotplug; h && n < 16; h = h->next)
-        if (h->events & event) list[n++] = h;
+        if (h->events & event) {
+            list[n].handle = h->handle;
+            list[n].cb = h->cb;
+            list[n].user = h->user;
+            list[n].ctx = h->ctx;
+            n++;
+        }
     pthread_mutex_unlock(&g_mu);
-    for (int i = 0; i < n; i++) list[i]->cb(NULL, d, (libusb_hotplug_event)event, list[i]->user);
+    for (int i = 0; i < n; i++) {
+        void *ctx = list[i].ctx;
+        if (ctx == tls_ctx) {
+            void *prev = tls_ctx;
+            list[i].cb(ctx, d, (libusb_hotplug_event)event, list[i].user);
+            tls_ctx = prev;
+            continue;
+        }
+        /* Another context's callback: queue it for that context's event loop. */
+        HpEvent *e = calloc(1, sizeof *e);
+        if (!e) continue;
+        e->handle = list[i].handle, e->event = event, e->cb = list[i].cb;
+        e->user = list[i].user, e->ctx = ctx, e->d = d;
+        dev_ref(d);
+        pthread_mutex_lock(&g_hp_mu);
+        if (g_hp_tail) g_hp_tail->next = e;
+        else g_hp_head = e;
+        g_hp_tail = e;
+        pthread_mutex_unlock(&g_hp_mu);
+        char c = 1;
+        (void)!write(g_pipe[1], &c, 1);
+    }
+}
+
+static int hotplug_registered(int handle) {
+    int found = 0;
+    pthread_mutex_lock(&g_mu);
+    for (Hotplug *h = g_hotplug; h; h = h->next)
+        if (h->handle == handle) {
+            found = 1;
+            break;
+        }
+    pthread_mutex_unlock(&g_mu);
+    return found;
+}
+
+static int drain_hotplug(void *ctx) {
+    HpEvent *head = NULL, *tail = NULL;
+    pthread_mutex_lock(&g_hp_mu);
+    HpEvent **pp = &g_hp_head;
+    while (*pp) {
+        HpEvent *e = *pp;
+        if (e->ctx == ctx) {
+            *pp = e->next;
+            e->next = NULL;
+            if (tail) tail->next = e;
+            else head = e;
+            tail = e;
+        } else {
+            pp = &e->next;
+        }
+    }
+    if (!g_hp_head) g_hp_tail = NULL;
+    if (head) {
+        /* Cleared under the queue's lock: a completion queued after this write
+           leaves its own wake byte for the owner's poll. */
+        char buf[64];
+        while (read(g_pipe[0], buf, sizeof buf) > 0) {
+        }
+    }
+    pthread_mutex_unlock(&g_hp_mu);
+    for (HpEvent *e = head; e;) {
+        HpEvent *nx = e->next;
+        if (hotplug_registered(e->handle)) {
+            void *prev = tls_ctx;
+            tls_ctx = e->ctx;
+            e->cb(e->ctx, e->d, (libusb_hotplug_event)e->event, e->user);
+            tls_ctx = prev;
+        }
+        dev_unref(e->d);
+        free(e);
+        e = nx;
+    }
+    return head != NULL;
 }
 
 /* Bring g_dev up to date with the guest: called from the device list and the
@@ -165,6 +273,7 @@ static void refresh(void) {
 typedef struct Xfer {
     struct libusb_transfer *t;
     int cancel;
+    void *ctx; /* whose handle_events delivers this transfer's completion */
     struct Xfer *next;
 } Xfer;
 
@@ -180,7 +289,6 @@ static pthread_once_t g_workers_once = PTHREAD_ONCE_INIT;
 
 static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER;
 static Xfer *g_done_head, *g_done_tail;
-static int g_pipe[2] = {-1, -1};
 
 static Xfer *g_active[32]; /* the transfer each worker is running, for cancel */
 
@@ -381,6 +489,7 @@ int libusb_submit_transfer(struct libusb_transfer *t) {
     Xfer *x = xfer_of(t);
     x->cancel = 0;
     x->next = NULL;
+    x->ctx = t->dev_handle ? t->dev_handle->ctx : tls_ctx;
     int ix = t->type == LIBUSB_TRANSFER_TYPE_CONTROL ? 0 : ep_index(t->endpoint);
     Worker *w = &g_workers[ix];
     pthread_mutex_lock(&w->mu);
@@ -397,34 +506,55 @@ int libusb_cancel_transfer(struct libusb_transfer *t) {
     return 0;
 }
 
-static void drain_completions(void) {
-    char buf[64];
-    while (read(g_pipe[0], buf, sizeof buf) > 0) {
-    }
-    for (;;) {
-        pthread_mutex_lock(&g_done_mu);
-        Xfer *x = g_done_head;
-        if (x) {
-            g_done_head = x->next;
-            if (!g_done_head) g_done_tail = NULL;
+static int drain_completions(void *ctx) {
+    Xfer *head = NULL, *tail = NULL;
+    pthread_mutex_lock(&g_done_mu);
+    Xfer **pp = &g_done_head;
+    while (*pp) {
+        Xfer *x = *pp;
+        if (x->ctx == ctx) {
+            *pp = x->next;
+            x->next = NULL;
+            if (tail) tail->next = x;
+            else head = x;
+            tail = x;
+        } else {
+            pp = &x->next;
         }
-        pthread_mutex_unlock(&g_done_mu);
-        if (!x) break;
+    }
+    if (!g_done_head) g_done_tail = NULL;
+    if (head) {
+        /* Cleared under the queue's lock: a worker queues, unlocks and writes its
+           wake byte, so a completion not taken here leaves its byte set. */
+        char buf[64];
+        while (read(g_pipe[0], buf, sizeof buf) > 0) {
+        }
+    }
+    pthread_mutex_unlock(&g_done_mu);
+    for (Xfer *x = head; x;) {
+        Xfer *nx = x->next;
         struct libusb_transfer *t = x->t;
         int free_it = (t->flags & LIBUSB_TRANSFER_FREE_TRANSFER) != 0;
         if (t->callback) t->callback(t);
         if (free_it) libusb_free_transfer(t);
+        x = nx;
     }
+    return head != NULL;
 }
 
 int libusb_handle_events_timeout_completed(libusb_context *ctx, struct timeval *tv, int *completed) {
-    (void)ctx;
     pthread_once(&g_workers_once, workers_init);
+    void *prev_ctx = tls_ctx;
+    tls_ctx = ctx;
     pthread_mutex_lock(&g_cb_mu);
     refresh();
-    drain_completions();
+    drain_hotplug(ctx);
+    drain_completions(ctx);
     pthread_mutex_unlock(&g_cb_mu);
-    if (completed && *completed) return 0;
+    if (completed && *completed) {
+        tls_ctx = prev_ctx;
+        return 0;
+    }
     long us = tv ? tv->tv_sec * 1000000L + tv->tv_usec : 100000;
     if (us > 0) {
         fd_set fds;
@@ -433,9 +563,11 @@ int libusb_handle_events_timeout_completed(libusb_context *ctx, struct timeval *
         struct timeval w = {us / 1000000, (int)(us % 1000000)};
         select(g_pipe[0] + 1, &fds, NULL, NULL, &w);
         pthread_mutex_lock(&g_cb_mu);
-        drain_completions();
+        drain_hotplug(ctx);
+        drain_completions(ctx);
         pthread_mutex_unlock(&g_cb_mu);
     }
+    tls_ctx = prev_ctx;
     return 0;
 }
 
@@ -596,7 +728,9 @@ const char *libusb_error_name(int code) {
 }
 
 ssize_t libusb_get_device_list(libusb_context *ctx, libusb_device ***list) {
-    (void)ctx;
+    pthread_once(&g_workers_once, workers_init);
+    /* The caller opens the device it picks next; libusb_open takes this context. */
+    tls_ctx = ctx;
     refresh();
     libusb_device **l = calloc(2, sizeof *l);
     if (!l) return LIBUSB_ERROR_NO_MEM;
@@ -729,6 +863,7 @@ int libusb_open(libusb_device *d, libusb_device_handle **h) {
     if (!x) return LIBUSB_ERROR_NO_MEM;
     x->dev = libusb_ref_device(d);
     x->config = d->configs[0] && d->config_len[0] >= 6 ? d->configs[0][5] : 1;
+    x->ctx = tls_ctx;
     *h = x;
     return 0;
 }
@@ -791,12 +926,13 @@ int libusb_get_string_descriptor_ascii(libusb_device_handle *h, uint8_t idx, uns
 int libusb_hotplug_register_callback(libusb_context *ctx, int events, int flags, int vendor, int product,
                                      int dev_class, libusb_hotplug_callback_fn cb, void *user,
                                      libusb_hotplug_callback_handle *handle) {
-    (void)ctx, (void)vendor, (void)product, (void)dev_class;
+    (void)vendor, (void)product, (void)dev_class;
     Hotplug *h = calloc(1, sizeof *h);
     if (!h) return LIBUSB_ERROR_NO_MEM;
     h->events = events;
     h->cb = cb;
     h->user = user;
+    h->ctx = ctx;
     pthread_mutex_lock(&g_mu);
     h->handle = g_hotplug_next++;
     h->next = g_hotplug;
@@ -805,21 +941,52 @@ int libusb_hotplug_register_callback(libusb_context *ctx, int events, int flags,
     if (now) now->refs++;
     pthread_mutex_unlock(&g_mu);
     if (handle) *handle = h->handle;
-    if ((flags & LIBUSB_HOTPLUG_ENUMERATE) && now && (events & LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED))
+    if ((flags & LIBUSB_HOTPLUG_ENUMERATE) && now && (events & LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED)) {
+        void *prev = tls_ctx;
+        tls_ctx = ctx;
         cb(ctx, now, LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED, user);
+        tls_ctx = prev;
+    }
     if (now) dev_unref(now);
     return 0;
 }
 
 void libusb_hotplug_deregister_callback(libusb_context *ctx, libusb_hotplug_callback_handle handle) {
     (void)ctx;
+    Hotplug *dead = NULL;
     pthread_mutex_lock(&g_mu);
     for (Hotplug **p = &g_hotplug; *p; p = &(*p)->next)
         if ((*p)->handle == handle) {
-            Hotplug *h = *p;
-            *p = h->next;
-            free(h);
+            dead = *p;
+            *p = dead->next;
             break;
         }
     pthread_mutex_unlock(&g_mu);
+    /* Drop events queued for this callback that its context's event loop has not seen. */
+    HpEvent *keep = NULL, *keep_tail = NULL, *drop = NULL, *drop_tail = NULL;
+    pthread_mutex_lock(&g_hp_mu);
+    for (HpEvent *e = g_hp_head; e;) {
+        HpEvent *nx = e->next;
+        e->next = NULL;
+        if (e->handle == handle) {
+            if (drop_tail) drop_tail->next = e;
+            else drop = e;
+            drop_tail = e;
+        } else {
+            if (keep_tail) keep_tail->next = e;
+            else keep = e;
+            keep_tail = e;
+        }
+        e = nx;
+    }
+    g_hp_head = keep;
+    g_hp_tail = keep_tail;
+    pthread_mutex_unlock(&g_hp_mu);
+    for (HpEvent *e = drop; e;) {
+        HpEvent *nx = e->next;
+        dev_unref(e->d);
+        free(e);
+        e = nx;
+    }
+    free(dead);
 }

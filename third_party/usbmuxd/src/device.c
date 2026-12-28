@@ -28,6 +28,7 @@
 #include <sys/time.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -482,17 +483,19 @@ void device_client_process(int device_id, struct mux_client *client, short event
 		// Client is ready to receive data, send what we have
 		// in the client's connection buffer (if there is any)
 		size = client_write(conn->client, conn->ib_buf, conn->ib_size);
-		if(size <= 0) {
-			usbmuxd_log(LL_DEBUG, "error writing to client (%d)", size);
+		if(size < 0) {
+			usbmuxd_log(LL_WARNING, "error writing to client (%d: %s)", size, strerror(errno));
 			connection_teardown(conn);
 			return;
 		}
-		conn->tx_ack += size;
-		if(size == (int)conn->ib_size) {
-			conn->ib_size = 0;
-		} else {
-			conn->ib_size -= size;
-			memmove(conn->ib_buf, conn->ib_buf + size, conn->ib_size);
+		if(size > 0) {
+			conn->tx_ack += size;
+			if(size == (int)conn->ib_size) {
+				conn->ib_size = 0;
+			} else {
+				conn->ib_size -= size;
+				memmove(conn->ib_buf, conn->ib_buf + size, conn->ib_size);
+			}
 		}
 	}
 	if((events & POLLIN) && conn->sendable > 0) {
@@ -500,9 +503,13 @@ void device_client_process(int device_id, struct mux_client *client, short event
 		// convert it to tcp and send to the device
 		// (if the device's input buffer is not full)
 		size = client_read(conn->client, conn->ob_buf, conn->sendable);
+		if(size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+			update_connection(conn);
+			return;
+		}
 		if(size <= 0) {
 			if (size < 0) {
-				usbmuxd_log(LL_DEBUG, "error reading from client (%d)", size);
+				usbmuxd_log(LL_WARNING, "error reading from client (%d: %s)", size, strerror(errno));
 			}
 			connection_teardown(conn);
 			return;
@@ -705,7 +712,7 @@ static void device_tcp_input(struct mux_device *dev, struct tcphdr *th, unsigned
 		}
 	} else if(conn->state == CONN_CONNECTED) {
 		if(th->th_flags != TH_ACK) {
-			usbmuxd_log(LL_INFO, "Connection reset by device %d (%d->%d)", dev->id, sport, dport);
+			usbmuxd_log(LL_NOTICE, "Connection reset by device %d (%d->%d) flags 0x%x", dev->id, sport, dport, th->th_flags);
 			if(th->th_flags & TH_RST)
 				conn->state = CONN_DYING;
 			connection_teardown(conn);

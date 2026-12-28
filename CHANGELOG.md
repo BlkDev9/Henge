@@ -6,6 +6,86 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A restore's USB callbacks stay on their own thread, so a long install no longer loses its restored connection mid-write
+
+- A macOS 27 install that failed at "Writing macOS" (`henge: install step 2 20%`, `30%`, `40%`,
+  then `[1] Device 1: ERROR: socketIsClosed sock_receive returned errno 54`, `Could not read data
+  (-256). Aborting.`, `install: restore finished: -11`, guest restart afterwards) failed before
+  `HV_UNIT` existed, so the page-unit linker was not the cause. The installer runs usbmuxd and
+  idevicerestore in one process, and both drive `host/libusb_shim.c`: usbmuxd through the default
+  context (`libusb_init(NULL)`, `libusb_handle_events_timeout(NULL, ...)`) and idevicerestore's
+  libirecovery through its own context's event thread, which calls `libusb_handle_events_timeout`
+  every 100 ms (`third_party/libirecovery/src/libirecovery.c`). The shim had one completion queue
+  and one hotplug list for both: libirecovery's thread drained usbmuxd's transfer completions and
+  ran `tx_callback`/`rx_callback` (and usbmuxd's hotplug callback) on its own thread while
+  usbmuxd's main loop was in `client_process`/`device_client_process` or tearing a connection
+  down. usbmuxd is single-threaded, so the race could reset a connection with no error line at
+  the installer's log level: the guest's `restored` socket gets the reset (`socketIsClosed ...
+  errno 54`) and idevicerestore's receive then fails (`Could not read data (-256)`).
+- `host/libusb_shim.c` now keeps a context per transfer and per hotplug registration. A device
+  handle records the libusb context it was opened under (`libusb_open` takes the context of the
+  `libusb_get_device_list` or hotplug callback that led to it); a transfer's completion is queued
+  with that context and is drained and called back only by `libusb_handle_events*` for that same
+  context (the thread's context is carried in `tls_ctx`); and a hotplug callback registered on
+  another context is queued as an `HpEvent` (holding a device reference) and delivered by that
+  context's own event loop, woken through the shim's pipe. The wake pipe is cleared only by the
+  context that drained something, under its queue's lock, so a completion queued meanwhile keeps
+  its own wake. usbmuxd's completions and hotplug callbacks now run only on usbmuxd's thread and
+  libirecovery's only on libirecovery's.
+- `third_party/usbmuxd/src/device.c`: `device_client_process` treated `client_write`'s 0 (EAGAIN,
+  which `client_write` maps EAGAIN to) as a fatal write error and tore the connection down; EAGAIN
+  now leaves the buffer for the next poll, and `client_read`'s EAGAIN is retried instead of
+  ending the connection. The two client error lines and "Connection reset by device" are logged
+  at WARNING/NOTICE (they were DEBUG/INFO, below the installer's log level) so the next log says
+  why a link ended.
+- Verified on the build Mac: `make build/libusb_shim.o`, `tools/build_ios_restore.sh mac`
+  (`build/mac-restore/libhengerestore.a`) and `tools/build_ios_restore.sh` for iphoneos
+  (`build/ios/libhengerestore.a`) compile clean, and the changed `device.c` and `libusb_shim.c`
+  objects are rebuilt in both. Not run against a guest here: the next macOS 27 install is the
+  test.
+
+### A page unit's direct links stay in their own JIT segment
+
+- A latent hazard in `HV_UNIT` (from `7fca74f`, not the install failure above, which predates it):
+  a unit link is a plain `B` with no slot and no stub, so the segment eviction that unchains every
+  other cross-segment exit never saw it. The unit's linker (`hv_translate_unit_try` in
+  `core/translate.c`) patched a link to any target block within B's reach, whichever JIT segment
+  it was in; when the ring took the older segment back and reused its space, a surviving block
+  could branch into whatever code replaced its target. The linker now patches a unit link only
+  when the target block is in the link's own JIT segment; any other link keeps the cold fallback
+  exit the emitted words already carry, which leaves through the dispatcher at the target. A
+  cross-segment link left on the fallback is counted in `HvStats.unit_links_skipped`
+  (`core/machine.h`); `core/translate.h` and `docs/architecture.md` say the same.
+- Verification on the build Mac: `make test_jit` builds clean and `./build/test_jit` passes
+  (12 programs x 2 seeds, 0 failures), including the new `test_unit_links_same_segment`
+  (`tests/test_jit.c`): 400 unit passes with 12,000 links and 4,242 segment evictions in a 2-segment
+  ring, every program matching native before and after the ring turns over. The other host suites
+  built and pass on the same tree (`test_mmu` 478 checks, `test_exc` 110, `test_devices` 742,
+  `test_boot27` 45, `test_trans_cache`, `test_mem`, `test_workload` 16, `test_jit_region` and the
+  rest of `make test`; `hengevm` itself did not link there for want of libslirp).
+
+### User mapping anchors: the 24-slot registry stopped the warm cache answering the desktop
+- The 2026-12-28 log (`0.3.5 (101) 1313a886312a`) had `trans cache: no file at ...cache yet` on
+  this boot, so it translated everything once, and the `user mapping anchored at` lines stop after
+  exactly 24: `HV_MAP_ANCHORS` was 24, and the first second and a half of user land (tiny segments
+  around `0x1030...` plus a few at `0x181a...`) filled every slot. Nothing after them -- the dyld
+  shared cache (also the pinned tier's user half), every app, every framework -- was ever anchored,
+  so a warm file's user plans stayed keyed by the last boot's raw VAs and answered almost none of
+  the desktop, while every newly translated block in such a mapping re-walked the page tables
+  down to its run's base because the full registry never remembered the result.
+- `HV_MAP_ANCHORS` is now 2048 and `HV_NO_ANCHORS` 32 (`core/machine.h`); the descent's cap is
+  1M steps (16 GiB of 16 KB pages) and its span limit 16 GiB, so a multi-GB shared-cache mapping
+  can be anchored. `core/anchor.c`: a thread-local 8-entry extent cache answers the hot path
+  (blocks are translated a page's worth at a time); a registry scan fills it; the descent looks up
+  the nearest registered extent once and checks steps against it, instead of scanning the registry
+  at every page; and a full registry publishes the run as unanchored, so blocks there record raw
+  and never re-walk it. The registry is still append-only (base written once before the count is
+  published; only span grows), so readers stay lock-free.
+- `tests/test_mmu.c` now anchors 26 one-page mappings past the old limit (478 checks, 0 failures);
+  `test_jit` (12 programs x 2 seeds, page units), `test_trans_cache` and `test_boot27` (45 checks)
+  pass with it. Not booted in a guest: the next warm boot's `user mapping anchored at` lines and
+  replay share are the measurement.
+
 ### Return tables: a page or range TLBI drops only the address space it names, once
 - The `cc5ceaf69212` log of a macOS 27 desktop was slow to draw frames with
   `light branch-cache fills` at 10-20M/s, almost all `raw-return`: the return table missed on

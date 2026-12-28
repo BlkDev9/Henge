@@ -3818,6 +3818,12 @@ int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32
             uint64_t tpa = (page_pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (target & ((1ull << HV_TLB_PAGE_BITS) - 1));
             HvBlock *tb = hv_block_find(m, hv_block_hash(target, tpa, flags), target, tpa, flags, (uint32_t)gen);
             if (!tb || !tb->code) continue;
+            /* A unit link is a plain B with no slot to unchain it, so it may only lead to a block of
+               the link's own JIT segment (the pinned tier counts as one: it is never taken back). A
+               link into any other segment would still branch into that segment's freed code once
+               the ring takes the segment back and a newer block that owns the link survives; such
+               a link keeps its cold fallback, which exits to the dispatcher at the target. */
+            if (hv_jit_seg_of(m, tb->code) != hv_jit_seg_of(m, word)) { m->stats.unit_links_skipped++; continue; }
             int64_t off = tb->code - word;
             if (off < -(1 << 25) || off >= (1 << 25)) continue;
             uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
