@@ -104,6 +104,18 @@ PROGRAM boot27_island_writes
     ldr x0, [x21]
 END boot27_island_writes
 
+// A store to the page that aliases _boot27_leaf's TLB slot: x0 = the leaf's
+// page VA, x1 = another page's VA in the same TLB slot. The store must land
+// in x1's page, not through the leaf entry's addend.
+PROGRAM boot27_island_alias
+    mov x20, x0
+    mov x21, x1
+    blr x20
+    movz w3, #0x1234
+    str w3, [x21]
+    ldr w0, [x21]
+END boot27_island_alias
+
 // Grouped memory mix over a 1 MB buffer: a 32-byte block per iteration with two
 // pair accesses and two single accesses on the same base (one group), x1 passes.
 // Copies bytes 0..15 of every 32-byte block to 16..31.

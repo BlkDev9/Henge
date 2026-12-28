@@ -2767,6 +2767,15 @@ static int emit_smc_island(Emit *e, const Ool *o, uint32_t *br) {
     put(e, CMP_X(15, 6));
     br[nb++] = e->n;
     put(e, BNE_X(0));                                   /* not the sentinel: the ordinary miss */
+    /* The slot may hold another page's code-page entry (a TLB conflict): the sentinel alone does not
+       say it maps this access's page. Check the read tag as the hot path does: its page and the
+       access's end must agree, or this is the ordinary miss (refill slot, then come back). */
+    put(e, LDR_X(15, 7, tlb + offsetof(HvTlbEntry, read_tag)));
+    put(e, SUB_X(15, o->addr, 15));
+    put_add_imm(e, 15, 15, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
+    put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
+    br[nb++] = e->n;
+    put(e, CBNZ_X(15));                                 /* another page's entry in this slot */
     /* x15 = &pc_state->tlb_smc[0], x6 = the page's word pair */
     put(e, LDR_X(15, 28, HV_CPU_TLB_SMC_BASE));
     put_smc_slot(e, 6, 15, o->addr, table);

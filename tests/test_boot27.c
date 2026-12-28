@@ -16,6 +16,7 @@ DECLARE_PROGRAM(boot27_returns);
 DECLARE_PROGRAM(boot27_ibc);
 DECLARE_PROGRAM(boot27_kept_writes);
 DECLARE_PROGRAM(boot27_island_writes);
+DECLARE_PROGRAM(boot27_island_alias);
 DECLARE_PROGRAM(boot27_mem_mix);
 DECLARE_PROGRAM(boot27_blocks);
 extern const char boot27_programs_begin[], boot27_programs_finish[];
@@ -23,7 +24,7 @@ extern const char boot27_leaf[]; /* mov x0, #7; ret, copied to a writable page *
 extern const char boot27_ret_outer[], boot27_ret_inner[];
 
 static HvMachine m;
-static uint8_t *stack_buf, *data_buf, *data_buf2, *code_page, *ibc_buf, *pt_buf;
+static uint8_t *stack_buf, *data_buf, *data_buf2, *code_page, *ibc_buf, *pt_buf, *alias_buf;
 static int failures, checks;
 static volatile long sink;
 
@@ -31,10 +32,12 @@ static volatile long sink;
    addresses (identity mapped), the data buffers sit at one guest VA in two address
    spaces, and the page tables live at B27_PT_PA in guest RAM. */
 #define B27_DATA_VA 0x40000000ull
+#define B27_ALIAS_VA1 0x300000000ull
+#define B27_ALIAS_VA2 (B27_ALIAS_VA1 + (1ull << 30)) /* same TLB slot as VA1 */
 #define B27_PT_PA 0x70000000ull
 #define B27_PT_SIZE (2u << 20)
 #define B27_DATA_SIZE (1024u * 1024u)
-static uint64_t b27_ttbr[2], b27_pt_next;
+static uint64_t b27_ttbr[2], b27_alias_ttbr, b27_pt_next;
 
 static void check(const char *bench, const char *what, uint64_t got, uint64_t want) {
     checks++;
@@ -114,6 +117,19 @@ static int build_b27_page_tables(void) {
         uint64_t dpa = (uint64_t)(uintptr_t)(s ? data_buf2 : data_buf);
         if (b27_map_range(t, B27_DATA_VA, dpa, B27_DATA_SIZE) != 0) return -1;
     }
+    return 0;
+}
+
+static int build_b27_alias_table(void) {
+    uint64_t t = b27_pt_alloc();
+    if (!t) return -1;
+    b27_alias_ttbr = t | 0x33ull << 48;
+    uint64_t code = (uint64_t)(uintptr_t)boot27_programs_begin;
+    size_t code_len = (size_t)(boot27_programs_finish - boot27_programs_begin);
+    if (b27_map_range(t, code, code, code_len) != 0) return -1;
+    if (b27_map_range(t, (uint64_t)(uintptr_t)stack_buf, (uint64_t)(uintptr_t)stack_buf, 65536) != 0) return -1;
+    if (b27_map_page(t, B27_ALIAS_VA1, (uint64_t)(uintptr_t)code_page) != 0) return -1;
+    if (b27_map_page(t, B27_ALIAS_VA2, (uint64_t)(uintptr_t)alias_buf) != 0) return -1;
     return 0;
 }
 
@@ -561,6 +577,48 @@ static int bench_island_writes(void) {
     return bad;
 }
 
+/* A code-page entry in a TLB slot must not answer a store to another page that aliases the
+   slot: the island checks the read tag as well as the sentinel, or it stores through the
+   other page's addend. VA1 holds the translated leaf (its entry gets the write sentinel);
+   VA2 is another page in the same slot and receives the store. */
+static int bench_island_alias(void) {
+    static const TestProgram p = TEST_PROGRAM(boot27_island_alias);
+    static HvCpu cpu, init;
+    memcpy(code_page, boot27_leaf, 8);
+    memset(code_page + 8, 0, 16384 - 8);
+    memset(alias_buf, 0, 16384);
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 406, (uint64_t)(uintptr_t)stack_buf + 32768);
+    hv_cpu_reset(&cpu, &m);
+    cpu.mair_el1 = 0xff;
+    cpu.tcr_el1 = 16 | 2u << 14 | 1u << 23 | 5ull << 32;
+    cpu.ttbr0_el1 = b27_alias_ttbr;
+    cpu.sctlr_el1 |= 1 | 1u << 2 | 1u << 12;
+    cpu.wc_armed = 1;
+    hv_tlb_flush(&cpu);
+    int bad = 0;
+    for (int run = 0; run < 2; run++) {
+        memcpy(cpu.x, init.x, sizeof cpu.x);
+        memcpy(cpu.v, init.v, sizeof cpu.v);
+        cpu.sp = init.sp;
+        cpu.nzcv = init.nzcv;
+        cpu.fpcr = init.fpcr;
+        cpu.fpsr = init.fpsr;
+        cpu.x[0] = B27_ALIAS_VA1;
+        cpu.x[1] = B27_ALIAS_VA2;
+        cpu.pc = (uint64_t)(uintptr_t)p.start;
+        cpu.exit_reason = 0;
+        m.stop_pc = (uint64_t)(uintptr_t)p.end;
+        m.stop_pc2 = ~0ull;
+        if (hv_run(&cpu) != HV_EXIT_HALT) bad = 1;
+        check("island alias", "stored to the alias page", *(uint32_t *)(void *)alias_buf, 0x1234);
+        check("island alias", "loaded result", cpu.x[0], 0x1234);
+        check("island alias", "code page intact", memcmp(code_page, boot27_leaf, 8) == 0, 1);
+    }
+    m.stop_pc = ~0ull;
+    return bad;
+}
+
 static int bench_mem_mix(void) {
     static const TestProgram p = TEST_PROGRAM(boot27_mem_mix);
     static HvCpu init, out;
@@ -756,19 +814,23 @@ int main(void) {
     data_buf = aligned_alloc(16384, B27_DATA_SIZE);
     data_buf2 = aligned_alloc(16384, B27_DATA_SIZE);
     code_page = aligned_alloc(16384, 16384);
+    alias_buf = aligned_alloc(16384, 16384);
     ibc_buf = aligned_alloc(1u << 22, 1u << 22);
     pt_buf = aligned_alloc(16384, B27_PT_SIZE);
-    if (!stack_buf || !data_buf || !data_buf2 || !code_page || !ibc_buf || !pt_buf) return 1;
+    if (!stack_buf || !data_buf || !data_buf2 || !code_page || !alias_buf || !ibc_buf || !pt_buf) return 1;
     memset(code_page, 0, 16384);
+    memset(alias_buf, 0, 16384);
     memset(ibc_buf, 0, 1u << 22);
     memset(pt_buf, 0, B27_PT_SIZE);
     if (hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack_buf, 65536, stack_buf, 0) != 0) return 1;
     if (hv_machine_add_ram(&m, (uint64_t)(uintptr_t)data_buf, B27_DATA_SIZE, data_buf, 0) != 0) return 1;
     if (hv_machine_add_ram(&m, (uint64_t)(uintptr_t)code_page, 16384, code_page, 0) != 0) return 1;
+    if (hv_machine_add_ram(&m, (uint64_t)(uintptr_t)alias_buf, 16384, alias_buf, 0) != 0) return 1;
     if (hv_machine_add_ram(&m, (uint64_t)(uintptr_t)ibc_buf, 1u << 22, ibc_buf, 0) != 0) return 1;
     if (hv_machine_add_ram(&m, (uint64_t)(uintptr_t)data_buf2, B27_DATA_SIZE, data_buf2, 0) != 0) return 1;
     if (hv_machine_add_ram(&m, B27_PT_PA, B27_PT_SIZE, pt_buf, 0) != 0) return 1;
     if (build_b27_page_tables() != 0) return 1;
+    if (build_b27_alias_table() != 0) return 1;
 
     printf("boot27 benchmarks (mimicking the macOS 27 boot profile):\n");
     failures += bench_trans_cache_lookup();
@@ -779,6 +841,7 @@ int main(void) {
     failures += bench_ibc();
     failures += bench_kept_writes();
     failures += bench_island_writes();
+    failures += bench_island_alias();
     failures += bench_mem_mix();
     failures += bench_mmu_mix();
     failures += bench_mmu_switch();

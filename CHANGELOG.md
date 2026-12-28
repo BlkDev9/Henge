@@ -6,6 +6,21 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The code-page store island checks the TLB entry is for the accessed page
+- The 2026-12-28 macOS 15 log crashed in translated code (`signal 10`, `str w11, [x9, x15]`, host
+  `far 0x11c8cbedb0`) because the new code-page store island accepted any TLB entry whose
+  `write_tag` was `HV_TLB_WRITE_CODE` without checking that the entry mapped the accessed page.
+  A conflict slot holding another page's code-page entry (in the log, slot 25472 held page
+  `fffffdf098e00000` while the store addressed `fffffe0018e00000`) passed the sentinel test, loaded
+  the other page's addend (`0x211afebc000`) and stored through it. The island now compares the
+  entry's `read_tag` with the access's page and exact end before the store, falling through to the
+  ordinary refill stub on a mismatch (`core/translate.c`). `tests/boot27_programs.S` /
+  `tests/test_boot27.c` add `boot27_island_alias`: a translated leaf page and a store to a second
+  VA in the same TLB slot; the result lands in the right page and the leaf page is untouched.
+  Verified: `test_boot27` 45 checks, `test_mmu` 445, `test_jit` 12 programs x 2 seeds plus page
+  units, `test_trans_cache`, `test_mem`, `test_exc` 110, `test_devices` 742, `test_workload` 16, and
+  `make ios-sim-lib IOS_STUBS=1 -j4` pass. Not booted in a guest yet.
+
 ### A pinned code tier for the kernel and the shared cache, and page-unit translation with direct in-page links
 - **Pinned tier** (`HV_PIN_MB`, `host/jit_region.c`, `core/translate.c`, `core/dispatch.c`): the JIT region is split
   into the ring (the front, `hv_jit_ring_words`) and a never-evicted tail (`hv_jit_pin_words`, reserved by
