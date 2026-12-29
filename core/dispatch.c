@@ -135,6 +135,8 @@ void hv_flush_blocks(HvMachine *m) {
     if (m->free_bits) memset(m->free_bits, 0, (size_t)m->free_words * sizeof *m->free_bits);
     for (int i = 0; i < HV_JIT_SEG_SLOTS; i++) m->seg_slots_len[i] = 0;
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
+    for (int s = 0; s < HV_JIT_SEG_SLOTS; s++) m->slot_inc[s].len = 0; /* the incoming lists restart with the tags */
+    memset(m->slot_inc_failed, 0, sizeof m->slot_inc_failed);
     hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : hv_jit_default_segs(&m->jit)); /* after the limit: segments of what is used */
@@ -263,7 +265,6 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
        existed when the eviction began: no new chain can be made into the segment after this visit, and a slot
        whose tag goes away meanwhile is skipped by evict_unchain's re-check. */
     m->evict_scan_at = 0;
-    m->evict_scan_n = m->nslots < m->max_slots ? m->nslots : m->max_slots;
     m->evict_scan_done = 0;
     m->evict_n = 0;
     m->evict_inc_at = 0;
@@ -274,6 +275,33 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     m->evict_late_seen = 0;
     m->evict_late_untagged = 0;
     m->evict_poison = poison_on();
+    /* The incoming slots: the segment's own list of them (HvMachine.slot_inc, appended at
+       hv_slot_target_insert since the tag was set) when it can be trusted, else the flat walk of
+       every slot's tag byte (evict_scan_flat), which recovers anything a failed grow lost. The
+       steal swaps the array out whole: the segment starts a fresh list in the held one's buffer,
+       and nothing appends into the stolen one -- the first visit dropped the segment's blocks from
+       the hash and emptied every front cache, branch cache and return prediction, so nothing can
+       chain into it anew (the same snapshot property the flat walk relied on). */
+    if (hv_knob[HV_K_EVICTINC] && !m->slot_inc_failed[seg]) {
+        HvSlotInc *li = &m->slot_inc[seg];
+        uint32_t len = li->len, cap = li->cap;
+        uint32_t *v = li->v;
+        li->v = m->evict_inc_held;
+        li->cap = m->evict_inc_held_cap;
+        li->len = 0;
+        m->evict_inc_held = v;
+        m->evict_inc_held_cap = cap;
+        m->evict_scan_n = len;
+        m->evict_inc_list = 1;
+    } else {
+        m->evict_inc_list = 0;
+        m->evict_inc_held = NULL;
+        m->evict_inc_held_cap = 0;
+        m->evict_scan_n = m->nslots < m->max_slots ? m->nslots : m->max_slots;
+        if (m->slot_inc_failed[seg]) m->slot_inc_failed[seg] = 0; /* the flat walk recovered it */
+        m->stats.evict_inc_flat++;
+        m->slot_inc[seg].len = 0; /* the flat walk reads the tags: the list would only grow stale */
+    }
     __atomic_store_n(&m->evict_resume_at, 0, __ATOMIC_RELAXED); /* the dispatcher may scan at once */
     /* Optimistic, unless the writer is already at the ring's end: then it cannot place a block until this eviction hands
        the segment over, so there is nothing for a gap to let run (evict_hurry). */
@@ -286,18 +314,9 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
 
 static void evict_bucket(HvMachine *m);
 
-/* Scan the slots' target tags a slice at a time: the exits in other segments that a chain leads into the evicted
-   one, which evict_unchain then sends back to their stubs. Each chained entry costs a read of the slot's site -- an
-   array 80 MB away, 3.6 us when the walk is all miss (see the prefetch comment below) -- and a 64 MiB segment hands
-   over 100-260K of them, so building the list in one stop was the longest stop the ring ever cost: henge.log (build
-   575f06d, 2026-12-05) has 895.2 ms of 32 evictions, none of it in a phase timer, because the build ran after phase
-   0's had been closed. Scanning slot_tseg instead of the old 64x max_slots incoming bitmap frees ~107 MB at a 1 GB
-   code cache; it reads one byte a slot (nslots when the eviction began) where the bitmap read 1.68 MB, and the walk
-   is sliced the same way. Nothing can gain this segment's tag meanwhile: this eviction's first visit dropped the
-   segment's blocks from the hash and emptied every front cache, branch cache and return prediction, so nothing can
-   chain into it anew. A tag that goes away meanwhile -- an SMC invalidation dropping the block whose exit it was --
-   names a slot evict_unchain finds unpatched and skips. */
-static void evict_scan(HvMachine *m, uint64_t deadline, uint32_t gap) {
+/* The scan, in the shape the knob keeps for a segment whose list could not grow (and for
+   HV_EVICT_INC=0): a flat walk of every slot's tag byte. */
+static void evict_scan_flat(HvMachine *m, uint64_t deadline, uint32_t gap) {
     uint64_t t0 = mach_absolute_time();
     uint32_t idx = m->evict_scan_at, n = m->evict_scan_n, done = 0, checked = 0;
     const uint8_t mine = (uint8_t)(m->evict_seg + 1u);
@@ -320,6 +339,66 @@ static void evict_scan(HvMachine *m, uint64_t deadline, uint32_t gap) {
         }
         /* A slice ends between two slots: the slot above is done, its entry is in the list. Every 1024 slots the
            clock is read too, so a long run of untagged slots is still sliced. */
+        if (deadline && (done - checked >= 64 || (idx & 1023) == 0)) {
+            checked = done;
+            if (mach_absolute_time() >= deadline) {
+                idx++;
+                break;
+            }
+        }
+    }
+    m->evict_scan_at = idx;
+    if (idx < n) {
+        m->stats.evict_phase[3] += mach_absolute_time() - t0;
+        uint64_t at = gap ? mach_absolute_time() + (uint64_t)gap * 24u : 0;
+        __atomic_store_n(&m->evict_resume_at, at, __ATOMIC_RELAXED);
+        return;
+    }
+    evict_bucket(m); /* its time is the scan's: it is the last of the walk's work, all of it in this stop */
+    m->stats.evict_phase[3] += mach_absolute_time() - t0;
+}
+
+/* Scan the exits chained into the evicted segment a slice at a time, from the segment's own list
+   of them (HvMachine.slot_inc, stolen whole at evict_begin) instead of walking every slot's tag
+   byte. The list holds what the tags held when the eviction began: nothing can chain into the
+   segment anew (its blocks are out of the hash, the caches empty), an entry whose tag an
+   invalidation cleared meanwhile is skipped by the read here and by evict_unchain's re-check, and
+   an entry may name a slot whose tag has been set again since (the slot was freed by an earlier
+   eviction's drain and handed to a new exit) -- the read is of the slot's state now, which is
+   what the unchain undoes, and a second entry for the same slot is then a no-op. Each candidate
+   costs the tag read and, when it names this segment, the placement-site read the flat walk paid
+   per match; what it does not pay is the walk over the slots that never pointed here -- the
+   2026-12-29 log (macOS 15, 1 GB JIT) shows why that is worth removing: 17.4K of the entries the
+   flat walk matched per eviction were the segment's own exits, each classified by a random read
+   of its site, beside some 400 real incoming ones, and the whole flat scan was 5.6 ms of every
+   eviction's stops (202 ms over the boot's 36). */
+static void evict_scan(HvMachine *m, uint64_t deadline, uint32_t gap) {
+    uint64_t t0 = mach_absolute_time();
+    uint32_t idx = m->evict_scan_at, n = m->evict_scan_n, done = 0, checked = 0;
+    const uint8_t mine = (uint8_t)(m->evict_seg + 1u);
+    const uint32_t *list = m->evict_inc_held;
+    for (; idx < n; idx++) {
+        uint32_t s = list[idx];
+        uint8_t tag = __atomic_load_n(&m->slot_tseg[s], __ATOMIC_RELAXED);
+        if ((tag & ~HV_SLOT_PATCHED) == mine) {
+            uint32_t *site = hv_slot_dec(m, m->slot_site[s]);
+            uint32_t seg = site ? hv_jit_seg_of(m, site) : 0u;
+            /* Its site is in the segment going away: the drain frees that one; the entry is stale
+               (the slot was freed and re-taken by an exit of this segment) or the insert raced
+               nothing -- either way it is not the unchain's. */
+            if (hv_knob[HV_K_EVICTOWN] && seg == m->evict_seg) {
+                m->stats.evict_own++;
+            } else {
+                evict_cross = evict_grow(evict_cross, &evict_cross_cap, (size_t)m->evict_n + 1, sizeof *evict_cross);
+                evict_cross_seg = evict_grow(evict_cross_seg, &evict_cross_seg_cap, (size_t)m->evict_n + 1, 1);
+                evict_cross[m->evict_n] = s;
+                evict_cross_seg[m->evict_n] = (uint8_t)seg;
+                m->evict_n++;
+                done++;
+            }
+        }
+        /* A slice ends between two entries. Every 1024 the clock is read too, so a long run of
+           stale entries is still sliced. */
         if (deadline && (done - checked >= 64 || (idx & 1023) == 0)) {
             checked = done;
             if (mach_absolute_time() >= deadline) {
@@ -517,9 +596,14 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
         uint32_t idx = ss[i];
         /* The source block is gone. Its patch sites and addend are initialized
            again when the translator takes the slot. Only live links need undoing. */
-        if (m->slot_tseg[idx]) {
+        uint8_t tag = m->slot_tseg[idx];
+        if (tag) {
             hv_slot_target_remove(m, idx);
             m->slots[idx] = 0;
+            /* What the flat scan used to count here (own exits whose tag named this segment at scan
+               time; the list walk never sees them, the drain does, and a tag an invalidation cleared
+               meanwhile is a count the scan would have missed too). */
+            if ((tag & ~HV_SLOT_PATCHED) == m->evict_seg + 1u) m->stats.evict_own++;
         }
         /* Its page's list entry is undone whether or not the tag was still set: a slot whose tag a chain or an
            invalidation cleared is still a node of that list (slot_xpa names it), and a freed slot that is handed out
@@ -693,7 +777,10 @@ void hv_evict_blocks(HvMachine *m) {
        then free the segment's own slots (evict_drain). Each takes what is left of this visit's slice; the guest runs
        until the next visit is due in between. */
     if (!m->evict_background) {
-        if (m->evict_state == 1 && !m->evict_scan_done) evict_scan(m, deadline, gap);
+        if (m->evict_state == 1 && !m->evict_scan_done) {
+            if (m->evict_inc_list) evict_scan(m, deadline, gap);
+            else evict_scan_flat(m, deadline, gap);
+        }
         /* The dispatcher undoes the chains with the guest running (evict_unchain_now); a caller that drives this itself
            (the tests) has no dispatcher, so it is finished here. Only the slot reclaim needs every CPU parked. */
         if (m->evict_state == 1 && m->evict_scan_done && (!deadline || mach_absolute_time() < deadline))
@@ -740,7 +827,8 @@ static void evict_unchain_now(HvMachine *m) {
        running, in the same slice as the chains it finds. Nothing can add a bit to the bitmap meanwhile: the
        segment's blocks are already out of the hash and no chain can be made into them. */
     if (!m->evict_scan_done) {
-        evict_scan(m, deadline, hurry ? 0u : m->evict_gap_us);
+        if (m->evict_inc_list) evict_scan(m, deadline, hurry ? 0u : m->evict_gap_us);
+        else evict_scan_flat(m, deadline, hurry ? 0u : m->evict_gap_us);
         if (m->evict_state != 1 || !m->evict_scan_done) goto out; /* the scan used the slice */
         if (deadline && mach_absolute_time() >= deadline) goto out;
     }
@@ -1769,6 +1857,9 @@ static void print_stats(HvCpu *cpu) {
         if (s->evict_sweep_skipped != ((HvStats *)last)->evict_sweep_skipped)
             fprintf(stderr, "  evictions: the last-visit slot sweep was skipped %llu times (HV_EVICT_SWEEP runs it)\n",
                     (unsigned long long)(s->evict_sweep_skipped - ((HvStats *)last)->evict_sweep_skipped));
+        if (s->evict_inc_flat != ((HvStats *)last)->evict_inc_flat)
+            fprintf(stderr, "  evictions: %llu walked every slot's tag byte (HV_EVICT_INC off, or a segment whose list could not grow)\n",
+                    (unsigned long long)(s->evict_inc_flat - ((HvStats *)last)->evict_inc_flat));
         if (hv_knob[HV_K_SMCFINE])
             fprintf(stderr, "  writes to code pages/s: %.0f kept the page's blocks (HV_SMC_FINE), %.0f dropped them (%.0f for too many kept, %.0f by atomics)\n",
                     RATE(smc_kept), RATE(flush_smc), RATE(smc_quiet), RATE(smc_atomic));
@@ -2243,7 +2334,7 @@ static void chain(HvMachine *m, uint32_t *slot, HvBlock *b) {
             patched = 1;
         }
     }
-    hv_slot_target_insert(m, tseg, idx, patched);
+    hv_slot_target_insert(m, tseg, site ? hv_jit_seg_of(m, site) : 0u, idx, patched);
     m->stats.chained++;
     if (xa && m->stats_interval) m->stats.xchained++;
     hv_tr_unlock(m);

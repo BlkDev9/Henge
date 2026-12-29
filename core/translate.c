@@ -4081,7 +4081,7 @@ int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg) {
         m->seg_slots[seg][m->seg_slots_len[seg]++] = idx;
         if (m->slots[idx]) {
             uint32_t target_seg = hv_jit_seg_of(m, hv_slot_dec(m, m->slots[idx]));
-            hv_slot_target_insert(m, target_seg, idx, e->site[k].patched);
+            hv_slot_target_insert(m, target_seg, e->place_seg, idx, e->site[k].patched);
             /* Listed only when this slot's own B really was rewritten to a block by this placement: hv_invalidate_code
                takes a listed slot back to its stub, which is where an unpatched exit already goes, so writing that
                would only be a no-op -- except over a B that the dispatcher chained later, on an exit that is

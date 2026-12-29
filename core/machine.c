@@ -37,7 +37,7 @@ static void page_async_start(HvMachine *m);
 int hv_knob[HV_K_COUNT];
 /* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
 static int sync_boost_on;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT", "HV_AOT", "HV_ASYNC", "HV_TLBI_DEFER", "HV_JIT_IMAGE"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT", "HV_AOT", "HV_ASYNC", "HV_TLBI_DEFER", "HV_JIT_IMAGE", "HV_EVICT_INC"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -72,6 +72,12 @@ static void knobs_init(void) {
         Engine settings, like HV_AOT. Capture needs a recording translation cache, whose plans carry
         the pool's kinds and the sites the restore rebuilds from. */
     if (!getenv("HV_JIT_IMAGE")) hv_knob[HV_K_IMAGE] = 0;
+    /* HV_EVICT_INC: the eviction's scan reads the segment's own list of the exits other segments
+        chained into it (HvMachine.slot_inc, appended at hv_slot_target_insert) instead of walking
+        every slot's tag byte. A runtime choice: the appends never stop, so the scan's mode can
+        turn mid-boot, and the flat scan stays for a segment whose list could not grow. Off unless
+        asked in the core build (the tests drive both), on in the app's Engine settings. */
+    if (!getenv("HV_EVICT_INC")) hv_knob[HV_K_EVICTINC] = 0;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
     /* HV_SWITCH_FLUSH=2 (the checked skip): a local TLBI VMALLE1 within 20 us of a TTBR0 change is left out, one
        skip in 128 verified first with hv_tlb_check_all and the flush done if anything it kept no longer matches.
@@ -582,6 +588,30 @@ static uint64_t trans_cache_fingerprint(HvMachine *m) {
 }
 
 uint64_t hv_machine_cache_fingerprint(HvMachine *m) { return trans_cache_fingerprint(m); }
+
+/* Append a slot to the incoming list of the segment its exit chains into (hv_slot_target_insert,
+   core/machine.h). Never aborts: a grow that fails marks the segment, whose next eviction takes
+   the flat scan and recovers the slot from its tag. Appends happen whatever HV_EVICT_INC says, so
+   the scan's mode can turn mid-boot. Called under the translation lock (the tag's writers hold
+   it); the list is read at the segment's eviction, with every CPU parked. */
+void hv_slot_inc_push(HvMachine *m, uint32_t seg, uint32_t idx) {
+    if (seg >= HV_JIT_SEG_SLOTS) return;
+    HvSlotInc *li = &m->slot_inc[seg];
+    if (li->len == li->cap) {
+        size_t want = li->cap ? (size_t)li->cap * 2 : 64;
+        uint32_t *grown = realloc(li->v, want * sizeof *grown);
+        if (!grown) {
+            m->slot_inc_failed[seg] = 1;
+            return;
+        }
+        li->v = grown;
+        li->cap = (uint32_t)want;
+    }
+    li->v[li->len++] = idx;
+    /* A segment whose list once failed to grow keeps the flag until its flat-scan eviction: an
+       append lost then is gone from the list for good, and only the flat walk (which reads the
+       tags) is allowed to answer for that segment. */
+}
 
 static int init_rest(HvMachine *m) {
     hv_amx_init(); /* HV_AMX: whether this host runs Apple's matrix instructions, once */
@@ -1417,6 +1447,8 @@ void hv_machine_free(HvMachine *m) {
     }
     free(m->blocks);
     free(m->block_cold);
+    for (int i = 0; i < HV_JIT_SEG_SLOTS; i++) free(m->slot_inc[i].v);
+    free(m->evict_inc_held);
     free(m->chunk_len);
     free(m->chunk_seg);
     free(m->chunk_next);

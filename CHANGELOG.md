@@ -6,6 +6,52 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The eviction's scan reads the segment's own incoming list: 5.6 ms of every eviction's stop down to the list walk
+- The item the Sequoia-log change left as the next lever. The 2026-12-29 log (macOS 15, 1 GB JIT)
+  says what the flat scan's 5.6 ms per eviction (202 ms over the boot's 36) is made of, and it is
+  not the walk over the tag bytes: the walk matched ~17.4K slots per eviction, and ~17K of them
+  were the segment's *own* exits (their placement site is in the segment going away), each
+  classified by a random read of its site pointer that then does nothing -- the drain frees those
+  slots from `seg_slots[seg]` anyway, in memory order. The real incoming chains were ~400 per
+  eviction. So the scan's cost is per-*match* random reads, and the fix is not a faster walk over
+  all slots but not walking at all.
+- `HvMachine.slot_inc[seg]` (`core/machine.h`): a per-JIT-segment array of the exits other segments
+  chained into it, appended by `hv_slot_target_insert` -- the one place a slot's target tag is set
+  (`core/translate.c`'s commit, `chain()` in `core/dispatch.c`, the placed-code image's restore),
+  which now names the site's segment beside the target's. An own slot (site and target in one
+  segment) is not listed: the drain owns it. The append costs one sequential write; it is not on
+  the hot chain path -- `chain()` refuses a slot that is already tagged, so a slot is appended
+  once per chaining cycle, exactly when its tag is born. Appends never stop, whatever
+  `HV_EVICT_INC` says, so the scan's mode can turn mid-boot. There are no per-slot link arrays at
+  all (the shape this was deferred over -- doubly-linked lists, ~8 bytes a slot, and a rewrite per
+  chain): the eviction is the list's only reader and it consumes the array whole -- `evict_begin`
+  steals it in a swap (the segment restarts a fresh list in the freed buffer), the scan re-checks
+  each entry's tag (an invalidation that cleared one since leaves a stale entry that costs one
+  read), and the unchain's own re-checks make a duplicate entry for a re-chained slot a no-op.
+  The arrays hold what accumulated since the segment's last turn-over -- about 400 entries a
+  segment in this log, a few MB where a run chains heavily across segments.
+- `evict_scan` (`core/dispatch.c`) walks the stolen list instead of every slot: the same
+  per-candidate work the flat walk did per match (tag read, site's segment, `HV_EVICT_OWN` skip,
+  into `evict_cross` for the bucket), sliced the same way, and none of the walk. The flat walk
+  stays as `evict_scan_flat` for `HV_EVICT_INC=0` and for a segment whose list could not grow
+  (the push marks it instead of losing the slot; the flat scan recovers everything from the tags,
+  the counter is `HvStats.evict_inc_flat` and the stats line says when it moved). The background
+  path (`evict_unchain_now`) takes the same branch. `evict_own` moves to the drain, which walks
+  `seg_slots[seg]` anyway: own exits whose tag named the segment, the same set the flat scan
+  counted at scan time. A flush resets the lists with the tags.
+- The knob `HV_EVICT_INC` (Code cache, off in the core build -- the tests drive both shapes -- on
+  in the app's Engine settings). Measured here only as equivalence: `test_evict_incoming_list`
+  (new, in `tests/test_jit.c`) runs `evict_setup`'s crafted evictions through the list path in one
+  visit and in slices and through the flat path, and `evict_same` holds -- the same unchained
+  count (128), the same tables, the same patched-back words. Not yet measured on a device: the
+  next field log answers it, the eviction line's scan phase should drop from ~5.6 ms toward the
+  list's walk (hundreds of entries), and the `flat` line should stay silent.
+- All 27 host tests pass; the iOS library builds. Not done, said plainly: the unchain itself (the
+  larger half of the exits phase, ~28 ms an eviction) still walks its list per slot with the same
+  random reads -- the scan's win does not touch it; and the scan's list does nothing for a run
+  whose chains land in the segment being filled (the own-dominated shape this log shows) beyond
+  deleting the walk, which is what it was asked to do.
+
 ### The code-check page hash on the CRC32 unit: four crc32cx chains instead of a serial multiply chain
 - `page_hash` (`core/machine.c`, now `hv_code_hash_page`) hashed each 16 KB code page with one
   serial multiply chain -- 2048 dependent rounds, each `h = (h ^ w) * 0x100000001b3 + (h >> 29)`

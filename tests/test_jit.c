@@ -57,7 +57,7 @@ static int test_eviction_branch_range(void) {
         m.slot_site[i] = hv_slot_enc(&m, site);
         m.slot_stub[i] = hv_slot_enc(&m, site + 4);
         m.slot_cond[i] = hv_slot_enc(&m, hot);
-        hv_slot_target_insert(&m, 0, i, cases[i].direct_site || cases[i].direct_hot);
+        hv_slot_target_insert(&m, 0, hv_jit_seg_of(&m, site), i, cases[i].direct_site || cases[i].direct_hot);
         uint32_t branch = 0x14000004, hot_branch = cases[i].hot_op;
         if (cases[i].direct_site) bad |= !hv_branch_retarget(&branch, cases[i].target - cases[i].site);
         int to = cases[i].direct_hot ? cases[i].target : cases[i].site;
@@ -88,12 +88,14 @@ static int test_incoming_slots(void) {
     hv_jit_ring(&m.jit, 64);
     uint32_t last = m.max_slots - 1;
     m.slots[0] = m.slots[63] = m.slots[64] = m.slots[last] = 0xffffffffu;
-    hv_slot_target_insert(&m, 0, 0, 0);
-    hv_slot_target_insert(&m, 0, 63, 0);
-    hv_slot_target_insert(&m, 0, 64, 0);
-    hv_slot_target_insert(&m, 63, last, 0);
+    /* Site segments the flat scan would read (these slots' sites are unset: not own), so the
+       lists the appends build name the same slots the scan finds, whatever the knob says. */
+    hv_slot_target_insert(&m, 0, 1, 0, 0);
+    hv_slot_target_insert(&m, 0, 1, 63, 0);
+    hv_slot_target_insert(&m, 0, 1, 64, 0);
+    hv_slot_target_insert(&m, 63, 0, last, 0);
     hv_slot_target_remove(&m, 63);
-    hv_slot_target_insert(&m, 1, 63, 0);
+    hv_slot_target_insert(&m, 1, 0, 63, 0);
     m.nslots = last + 1;
     hv_evict_blocks(&m);
     int bad = m.stats.evict_unchained != 2 || m.slots[0] || m.slots[64] || !m.slots[63] || !m.slots[last];
@@ -102,7 +104,7 @@ static int test_incoming_slots(void) {
     hv_flush_blocks(&m);
     hv_jit_ring(&m.jit, 64);
     m.slots[last] = 0xffffffffu;
-    hv_slot_target_insert(&m, 1, last, 0);
+    hv_slot_target_insert(&m, 1, 0, last, 0);
     m.jit.end = (size_t)63 * m.jit.seg_words;
     hv_evict_blocks(&m);
     bad |= m.stats.evict_unchained != 3 || !m.slots[last];
@@ -182,7 +184,7 @@ static int evict_setup(HvMachine *m) {
             uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
             hv_jit_write(&m->jit, site, &insn, 4);
         }
-        hv_slot_target_insert(m, 1 + (idx & 2 ? 1 : 0), idx, patched);
+        hv_slot_target_insert(m, 1 + (idx & 2 ? 1 : 0), 0, idx, patched);
         if (idx & 3) m->slot_xpa[idx] = 0xffffffffu; /* no RAM region: skips the list */
     }
     /* 128 slots owned by segment 1, chained into segment 0: the exits an eviction has to unchain. */
@@ -195,7 +197,7 @@ static int evict_setup(HvMachine *m) {
         m->slot_site[idx] = hv_slot_enc(m, site);
         m->slot_stub[idx] = hv_slot_enc(m, stub);
         hv_jit_write(&m->jit, site, &insn, 4);
-        hv_slot_target_insert(m, 0, idx, (int)(k & 1));
+        hv_slot_target_insert(m, 0, 1, idx, (int)(k & 1));
         if (k & 1) m->slot_xpa[idx] = 0xffffffffu;
     }
     m->nslots = 640; /* as if the translator had handed every slot out: what the comparison walks */
@@ -204,21 +206,29 @@ static int evict_setup(HvMachine *m) {
 
 static int evict_same(HvMachine *a, HvMachine *b) {
     int bad = 0;
-    bad |= a->stats.evict_blocks != b->stats.evict_blocks;
-    bad |= a->stats.evict_unchained != b->stats.evict_unchained;
-    bad |= a->stats.evict_slot_only != b->stats.evict_slot_only;
-    bad |= a->nblocks != b->nblocks || a->nslots != b->nslots;
-    bad |= a->nslot_free != b->nslot_free;
-    for (uint32_t w = 0; w < a->free_words; w++) bad |= a->free_bits[w] != b->free_bits[w];
-    for (int s = 0; s < HV_JIT_MAX_SEGS; s++) bad |= a->seg_slots_len[s] != b->seg_slots_len[s];
+    int trace = getenv("HV_TRACE_EVICT") != NULL;
+#define EV_SAME(cond, name) do { if (cond) { bad = 1; if (trace) fprintf(stderr, "  evict_same: %s\n", name); } } while (0)
+    EV_SAME(a->stats.evict_blocks != b->stats.evict_blocks, "evict_blocks");
+    EV_SAME(a->stats.evict_unchained != b->stats.evict_unchained, "evict_unchained");
+    EV_SAME(a->stats.evict_slot_only != b->stats.evict_slot_only, "evict_slot_only");
+    EV_SAME(a->nblocks != b->nblocks || a->nslots != b->nslots, "nblocks/nslots");
+    EV_SAME(a->nslot_free != b->nslot_free, "nslot_free");
+    for (uint32_t w = 0; w < a->free_words; w++)
+        if (a->free_bits[w] != b->free_bits[w]) { bad = 1; if (trace) fprintf(stderr, "  evict_same: free_bits[%u]\n", w); }
+    for (int s = 0; s < HV_JIT_MAX_SEGS; s++)
+        EV_SAME(a->seg_slots_len[s] != b->seg_slots_len[s], "seg_slots_len");
     for (uint32_t i = 0; i < a->nslots; i++) {
-        bad |= !a->slots[i] != !b->slots[i];
-        bad |= a->slot_tseg[i] != b->slot_tseg[i];
-        bad |= !a->slot_xpa[i] != !b->slot_xpa[i];
-        bad |= a->slot_xa[i] != b->slot_xa[i];
+        EV_SAME(!a->slots[i] != !b->slots[i], "slots");
+        EV_SAME(a->slot_tseg[i] != b->slot_tseg[i], "slot_tseg");
+        EV_SAME(!a->slot_xpa[i] != !b->slot_xpa[i], "slot_xpa");
+        EV_SAME(a->slot_xa[i] != b->slot_xa[i], "slot_xa");
     }
     for (size_t off = 0; off < (1u << 20); off++) /* the words the eviction patched back: the same in both */
-        if (a->jit.base[off] != b->jit.base[off]) { bad = 1; break; }
+        if (a->jit.base[off] != b->jit.base[off]) {
+            bad = 1;
+            if (trace) fprintf(stderr, "  evict_same: jit word %zu (%08x vs %08x)\n", off, a->jit.base[off], b->jit.base[off]);
+            break;
+        }
     return bad;
 }
 
@@ -251,7 +261,7 @@ static int test_evict_slices(void) {
             c.seg_slots[0][c.seg_slots_len[0]++] = 640;
             c.slots[640] = hv_slot_enc(&c, c.jit.base + 4);
             c.slots[641] = hv_slot_enc(&c, c.jit.base + 8);
-            hv_slot_target_insert(&c, 0, 641, 0);
+            hv_slot_target_insert(&c, 0, 1, 641, 0);
         }
     } while (c.evict_state && visits < 4096);
     bad |= visits < 8 || c.evict_state != 0 || c.stats.evict_slices != (uint64_t)visits;
@@ -824,13 +834,13 @@ static int test_evict_sweep_gate(void) {
     m.evict_slice_us = 0; /* one visit */
     hv_jit_ring(&m.jit, 4);
     m.slots[0] = 0xffffffffu;
-    hv_slot_target_insert(&m, 0, 0, 0);
+    hv_slot_target_insert(&m, 0, 1, 0, 0);
     m.nslots = 1;
     hv_evict_blocks(&m);
     int bad = m.stats.evict_sweep_skipped != 1 || m.stats.evict_unchained != 1 ||
               m.slots[0] != 0 || m.slot_tseg[0] != 0;
     m.slots[0] = 0xffffffffu;
-    hv_slot_target_insert(&m, 1, 0, 0);
+    hv_slot_target_insert(&m, 1, 0, 0, 0);
     setenv("HV_EVICT_SWEEP", "1", 1);
     hv_evict_blocks(&m);
     bad |= m.stats.evict_sweep_skipped != 1 || m.stats.evict_unchained != 2 ||
@@ -1101,6 +1111,52 @@ static int test_barrier_defer(void) {
     return bad;
 }
 
+/* The same eviction with the incoming slots taken from the segment's own list (HV_EVICT_INC) and
+   from the flat walk of every slot's tag byte: the tables it leaves behind must be the same, and
+   the list path in slices against the flat path in one visit, and the other way round. */
+static int test_evict_incoming_list(void) {
+    static HvMachine a, b, c;
+    int bad = evict_setup(&c); /* flat: the knob reads the unset env at init */
+    setenv("HV_EVICT_INC", "1", 1);
+    bad |= evict_setup(&a) | evict_setup(&b);
+    unsetenv("HV_EVICT_INC");
+    if (bad) {
+        printf("the incoming list's eviction: FAIL (setup)\n");
+        return 1;
+    }
+    a.evict_slice_us = 0, a.evict_slice_slots = 0;
+    hv_evict_blocks(&a);
+    bad |= a.evict_state != 0 || !a.evict_inc_list || a.stats.evict_inc_flat != 0;
+    /* The list the scan read was the segment's own, and the segment starts a fresh one: the next
+       eviction's appends are the next eviction's. */
+    bad |= a.slot_inc[0].len != 0;
+    b.evict_slice_us = 0, b.evict_slice_slots = 7;
+    int visits = 0;
+    do { hv_evict_blocks(&b); visits++; } while (b.evict_state && visits < 4096);
+    bad |= b.evict_state != 0 || !b.evict_inc_list || visits < 2;
+    bad |= evict_same(&a, &b);
+    /* The flat path, for the same setup: every table the two shapes leave must agree. The knob is
+       global (it was read at each machine's init), so the flat machine's eviction says so here. */
+    hv_knob[HV_K_EVICTINC] = 0;
+    c.evict_slice_us = 0, c.evict_slice_slots = 0;
+    hv_evict_blocks(&c);
+    bad |= c.evict_state != 0 || c.evict_inc_list || c.stats.evict_inc_flat != 1;
+    /* A segment whose list could not grow takes the flat scan too, and its flag is spent by it. */
+    hv_knob[HV_K_EVICTINC] = 1;
+    static HvMachine e;
+    bad |= evict_setup(&e);
+    e.slot_inc_failed[0] = 1;
+    e.evict_slice_us = 0, e.evict_slice_slots = 0;
+    hv_evict_blocks(&e);
+    bad |= e.evict_state != 0 || e.evict_inc_list || e.stats.evict_inc_flat != 1 || e.slot_inc_failed[0];
+    bad |= evict_same(&a, &e);
+    bad |= evict_same(&a, &c);
+    if (bad) printf("  list %lld unchained, flat %lld\n",
+                    (long long)a.stats.evict_unchained, (long long)c.stats.evict_unchained);
+    printf("the eviction reads the segment's own incoming list: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -1118,6 +1174,7 @@ int main(void) {
 
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
+                 test_evict_incoming_list() +
                  test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() +
                  test_evict_late_sweep_slices() + test_evict_sweep_gate() + test_evict_return() + test_replayed_chain() +
                  test_plain_pool() + test_cross_slide_replay() + test_cross_slide_returns();

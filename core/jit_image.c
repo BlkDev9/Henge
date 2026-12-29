@@ -942,7 +942,7 @@ int hv_jit_image_restore(HvMachine *m, const char *path, uint64_t fingerprint) {
                 if (off >= -(1 << 25) && off < (1 << 25)) {
                     uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
                     img_write(r, at, &insn, 4);
-                    hv_slot_target_insert(m, hv_jit_seg_of(m, code), slot, 1);
+                    hv_slot_target_insert(m, hv_jit_seg_of(m, code), hv_jit_seg_of(m, b->code), slot, 1);
                     m->stats.chained_early++;
                 }
                 if (s.has_cond) {

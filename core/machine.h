@@ -88,6 +88,9 @@ typedef struct HvBlock {
 } HvBlock;
 _Static_assert(sizeof(HvBlock) == 64, "compact block record");
 
+/* Per JIT segment: the exits other segments chained into it (see HvMachine.slot_inc). */
+typedef struct { uint32_t *v; uint32_t len, cap; } HvSlotInc;
+
 /* The block's 16 KB page index within its RAM region, from ram/pa (once a uint64_t field here). */
 static inline uint64_t hv_block_pg(const HvBlock *b) {
     return (b->pa - b->ram->pa) >> HV_TLB_PAGE_BITS;
@@ -126,6 +129,8 @@ typedef struct HvStats {
     uint64_t evict_own;       /* chains left to the drain: their site is in the evicted segment (HV_EVICT_OWN) */
     uint64_t evict_sweep_skipped; /* last-visit sweeps not run (HV_EVICT_SWEEP off): every writer moves a slot's
                                      value and its tag together, so the sweep is a net, not work (dispatch.c) */
+    uint64_t evict_inc_flat;  /* evictions whose incoming slots the flat scan walked (HV_EVICT_INC off,
+                                 or a segment whose list could not grow) */
     uint64_t evict_slices;    /* visits an eviction took: the guest ran between them (HvMachine.evict_slice_us) */
     uint64_t evict_visit_max; /* the longest single visit of any eviction: what the guest was stopped for in one go */
     uint64_t evict_hurried;   /* visits that did the rest of the eviction in one go: the writer had no room to run in */
@@ -648,6 +653,19 @@ typedef struct HvMachine {
        ~0 for a flat block (HV_K2) and for one not yet placed. Set by placement, read by the
        placed-code image's capture (core/jit_image.c); the hot part is b->code itself. */
     uint32_t *block_cold;
+    /* Per JIT segment: the exits chained into it from other segments, appended when the slot's
+       target tag is set (hv_slot_target_insert, the only tag-setter, which names the site's
+       segment beside the target's) and consumed by that segment's eviction: evict_begin steals
+       the whole array (the segment starts a fresh one in the swap), evict_scan reads it instead
+       of walking every slot's tag byte, and the unchain's re-check skips an entry whose tag an
+       invalidation cleared meanwhile. Appends never stop (the flat scan is the fallback), so the
+       knob can turn mid-boot (HV_EVICT_INC); a push that could not grow marks the segment, whose
+       next eviction takes the flat scan and recovers everything from the tags. */
+    HvSlotInc slot_inc[HV_JIT_SEG_SLOTS];
+    uint8_t slot_inc_failed[HV_JIT_SEG_SLOTS];
+    uint32_t *evict_inc_held;        /* the stolen array the running eviction reads */
+    uint32_t evict_inc_held_cap;
+    uint8_t evict_inc_list;          /* this eviction reads the stolen list, not the flat walk */
     uint32_t seg_chunk_head[HV_JIT_SEG_SLOTS], seg_chunk_tail[HV_JIT_SEG_SLOTS];
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
@@ -815,8 +833,16 @@ static inline void hv_slot_target_set(HvMachine *m, uint32_t idx, uint64_t va) {
     for (int i = 0; i < 6; i++) p[i] = (uint8_t)(va >> (8 * i));
 }
 
-static inline void hv_slot_target_insert(HvMachine *m, uint32_t seg, uint32_t idx, int patched) {
+void hv_slot_inc_push(HvMachine *m, uint32_t seg, uint32_t idx);
+
+static inline void hv_slot_target_insert(HvMachine *m, uint32_t seg, uint32_t site_seg, uint32_t idx, int patched) {
     __atomic_store_n(&m->slot_tseg[idx], (uint8_t)((seg + 1u) | (patched ? HV_SLOT_PATCHED : 0)), __ATOMIC_RELEASE);
+    /* The segment's incoming list: a slot whose site is elsewhere must be found again when this
+       segment is taken back (evict_scan's list walk). An own slot -- site and target in one
+       segment -- is not listed: its slot is in seg_slots[seg], which the drain frees with the
+       segment. Appends never stop, whatever the scan knob says, so the scan's mode can turn
+       mid-boot; a failed grow marks the segment for the flat scan (which reads the tags). */
+    if (seg != site_seg) hv_slot_inc_push(m, seg, idx);
 }
 
 static inline void hv_slot_target_remove(HvMachine *m, uint32_t idx) {
@@ -876,7 +902,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_VTDEC, HV_K_ANCHORS, HV_K_PRECACHE, HV_K_SMCISLAND, HV_K_UNIT, HV_K_AOT, HV_K_ASYNC, HV_K_TLBIDEFER, HV_K_IMAGE, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_VTDEC, HV_K_ANCHORS, HV_K_PRECACHE, HV_K_SMCISLAND, HV_K_UNIT, HV_K_AOT, HV_K_ASYNC, HV_K_TLBIDEFER, HV_K_IMAGE, HV_K_EVICTINC, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
