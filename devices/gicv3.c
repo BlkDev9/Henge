@@ -221,7 +221,10 @@ static void hv_gicv3_set_irq_body(HvGic *g, int intid, int level) {
     if (g->level[intid] == level) return; /* nothing changed: skip the rescan */
     if (g->edge[intid] && level) g->latch[intid] = 1;
     g->level[intid] = (uint8_t)level;
-    update_all_lines(g);
+    /* An SPI reaches only the CPU it routes to: the others' lines and best-SPI caches cannot change. */
+    int c = target_of(g, intid);
+    refresh_spi_best_cpu(g, c);
+    update_cpu_line(g, c);
 }
 
 static void hv_gicv3_set_ppi_body(HvGic *g, int c, int intid, int level) {
@@ -243,7 +246,9 @@ static void hv_gicv3_set_ppi_body(HvGic *g, int c, int intid, int level) {
 static void hv_gicv3_pend_body(HvGic *g, int intid) {
     if (intid < 32 || intid >= HV_GIC_NUM_IRQS) return;
     g->latch[intid] = 1;
-    update_all_lines(g);
+    int c = target_of(g, intid);
+    refresh_spi_best_cpu(g, c);
+    update_cpu_line(g, c);
 }
 
 /* ---- the CPU interface ---- */

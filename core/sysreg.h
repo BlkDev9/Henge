@@ -7,7 +7,13 @@
 
 #define HV_MIDR    0x611f0220ull
 #define HV_CTR_EL0 0x9444c004ull
+#define HV_CTR_EL0_DIC (HV_CTR_EL0 | (1ull << 29)) /* DIC=1: writes invalidate code synchronously */
 #define HV_CNTFRQ  24000000ull
+
+int hv_ic_ivau_drops(void);
+static inline uint64_t hv_ctr_el0(void) {
+    return hv_ic_ivau_drops() ? HV_CTR_EL0 : HV_CTR_EL0_DIC;
+}
 
 /* MRS, MSR (register and immediate), and SYS (DC, IC, TLBI, AT).
    Each returns 1 if the block must leave. */

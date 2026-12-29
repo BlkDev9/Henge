@@ -60,9 +60,14 @@ typedef struct HvAes {
        needed and kept for the next command instead of malloc/free per command. */
     uint8_t *tmp;
     size_t tmp_cap;
+    /* Cached CCCryptorRefs per [key context][encrypt][cbc], kept across DATA commands (a one-shot
+       CCCrypt rebuilt the key schedule every command). Dropped when that context's key changes;
+       a CBC one is reset to the context's IV before each job. Not part of the snapshot. */
+    void *cryptor[2][2][2];
 } HvAes;
 
 HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int intid);
+void hv_aes_free(HvAes *a);
 
 /* The first page's status registers, read without SIMD or a call (devices/aes_fast.c): the fast
    path in the TLB-miss slow path (HvMmio.fast_read) uses it for polling loops. 1 and the value when

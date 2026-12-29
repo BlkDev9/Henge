@@ -16,13 +16,14 @@
 /* ID registers: only features the translator handles. Host features are a
    superset (Apple M1 and later), so copied instructions always exist. */
 #define ID_AA64PFR0  0x1100000001110011ull /* EL0/EL1 AArch64, FP+AdvSIMD with FP16, GICv3 sysregs, CSV2, CSV3 */
-#define ID_AA64ISAR0 0x0011100110212120ull /* AES+PMULL, SHA1, SHA2/512, CRC32, LSE, RDM, SHA3, DotProd, FHM, FlagM */
+#define ID_AA64PFR1  0x0000000000000001ull /* BT (BTI hints already run as NOPs) */
+#define ID_AA64ISAR0 0x0211100110212120ull /* AES+PMULL, SHA1, SHA2/512, CRC32, LSE, RDM, SHA3, DotProd, FHM, FlagM, TLBIRANGE */
 #define ID_AA64ISAR1 0x0000001110211011ull /* DPB, PAuth (no-op), JSCVT, FCMA, LRCPC2, PACGA, FRINTTS, SB */
-#define ID_AA64MMFR0 0x0000000000100025ull /* 48-bit PA, 16-bit ASID, 4K/16K/64K granules */
+#define ID_AA64MMFR0 0x1000000000100025ull /* 48-bit PA, 16-bit ASID, 4K/16K/64K granules, ECV (CNTVCTSS/CNTPCTSS) */
 #define ID_AA64MMFR1 0x0000000000111000ull /* HPDS, LOR, PAN */
+#define ID_AA64MMFR2 0x0001000100000000ull /* LSE2 (AT=1), TTL */
 #define ID_AA64DFR0  0x0000000000000006ull /* Armv8 debug, no PMU */
 #define MIDR         HV_MIDR               /* Apple; a configuration constant for now */
-#define CTR_EL0      HV_CTR_EL0            /* 64-byte lines, PIPT I-cache, IDC */
 #define CLIDR        0x0a200023ull         /* L1 split, L2 unified */
 #define CNTFRQ       HV_CNTFRQ
 
@@ -76,7 +77,6 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
         *v = m->icc_read ? m->icc_read(m, cpu, reg) : 0; /* the GIC locks itself */
         return 0;
     }
-    uint64_t now = counter();
     switch (reg) {
     case R(3, 3, 4, 2, 0): *v = cpu->nzcv & 0xf0000000; return 0;
     case R(3, 3, 4, 2, 1): *v = cpu->daif; return 0;
@@ -110,7 +110,7 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
         /* This CPU's own timer raises its line at the dispatcher's ticks. xnu's idle loop, when the next timer is
            too close to sleep for, polls this register with interrupts masked inside chained blocks, which reach no
            tick: on an iPad it polled millions of times a second until the 1 ms kicker came. */
-        if (cpu->timer_due && m->timer_tick && now >= cpu->timer_due) cpu->timer_due = m->timer_tick(m, cpu);
+        if (cpu->timer_due && m->timer_tick && counter() >= cpu->timer_due) cpu->timer_due = m->timer_tick(m, cpu);
         *v = (cpu->pc_state && cpu->pc_state->irq_line ? 1u << 7 : 0) | (cpu->pc_state && cpu->pc_state->fiq_line ? 1u << 6 : 0);
         return 0;
     case R(3, 0, 13, 0, 1): *v = cpu->contextidr_el1; return 0;
@@ -127,12 +127,14 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
     case R(3, 0, 0, 0, 5): *v = cpu->mpidr; return 0;
     case R(3, 0, 0, 0, 6): *v = 0; return 0;                             /* REVIDR */
     case R(3, 0, 0, 4, 0): *v = ID_AA64PFR0; return 0;
+    case R(3, 0, 0, 4, 1): *v = ID_AA64PFR1; return 0;
     case R(3, 0, 0, 5, 0): *v = ID_AA64DFR0; return 0;
     case R(3, 0, 0, 6, 0): *v = ID_AA64ISAR0; return 0;
     case R(3, 0, 0, 6, 1): *v = ID_AA64ISAR1; return 0;
     case R(3, 0, 0, 7, 0): *v = ID_AA64MMFR0; return 0;
     case R(3, 0, 0, 7, 1): *v = ID_AA64MMFR1; return 0;
-    case R(3, 3, 0, 0, 1): *v = CTR_EL0; return 0;
+    case R(3, 0, 0, 7, 2): *v = ID_AA64MMFR2; return 0;
+    case R(3, 3, 0, 0, 1): *v = hv_ctr_el0(); return 0;
     case R(3, 3, 0, 0, 7): *v = 4; return 0;                             /* DCZID: 64-byte DC ZVA */
     case R(3, 1, 0, 0, 1): *v = CLIDR; return 0;
     case R(3, 1, 0, 0, 7): *v = 0; return 0;                             /* AIDR */
@@ -142,13 +144,13 @@ static int read_reg(HvCpu *cpu, uint32_t reg, uint64_t *v) {
 
     /* Generic timer */
     case R(3, 3, 14, 0, 0): *v = CNTFRQ; return 0;
-    case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): *v = now; return 0;
-    case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): *v = now - cpu->cntvoff; return 0;
-    case R(3, 3, 14, 2, 0): *v = (uint32_t)(cpu->cntp_cval - now); return 0;
-    case R(3, 3, 14, 2, 1): *v = timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, now); return 0;
+    case R(3, 3, 14, 0, 1): case R(3, 3, 14, 0, 5): *v = counter(); return 0;
+    case R(3, 3, 14, 0, 2): case R(3, 3, 14, 0, 6): *v = counter() - cpu->cntvoff; return 0;
+    case R(3, 3, 14, 2, 0): *v = (uint32_t)(cpu->cntp_cval - counter()); return 0;
+    case R(3, 3, 14, 2, 1): *v = timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, counter()); return 0;
     case R(3, 3, 14, 2, 2): *v = cpu->cntp_cval; return 0;
-    case R(3, 3, 14, 3, 0): *v = (uint32_t)(cpu->cntv_cval - (now - cpu->cntvoff)); return 0;
-    case R(3, 3, 14, 3, 1): *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, now - cpu->cntvoff); return 0;
+    case R(3, 3, 14, 3, 0): *v = (uint32_t)(cpu->cntv_cval - (counter() - cpu->cntvoff)); return 0;
+    case R(3, 3, 14, 3, 1): *v = timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, counter() - cpu->cntvoff); return 0;
     case R(3, 3, 14, 3, 2): *v = cpu->cntv_cval; return 0;
     }
     /* GIC CPU interface (ICC_*_EL1): handled above. */

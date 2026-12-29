@@ -441,10 +441,10 @@ static void add_tramp_rel(Emit *e, uint32_t at, uint32_t target) {
                                           .from_cold = (uint8_t)(cold ? REL_TRAMP_COLD : REL_TRAMP_HOT)};
 }
 
-static void put_ijc_jump(Emit *e, int check) {
+static void put_ijc_jump_reg(Emit *e, int check, int src) {
     if (e->no_ijc) {
         put(e, STP_X(0, 1, 28, 0));
-        put(e, MOV_X(0, 15));
+        put(e, MOV_X(0, src));
         put(e, STR_X(0, 28, HV_CPU_PC));
         uint32_t at = e->n;
         put(e, B_OP);
@@ -457,28 +457,33 @@ static void put_ijc_jump(Emit *e, int check) {
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
         to_exit = e->n;
-        put(e, 0x35000000u | 6);                            /* cbnz w6, exit (x15 still the VA) */
+        put(e, 0x35000000u | 6);                            /* cbnz w6, exit (src still the VA) */
     }
-    /* The tag, VA ^ salt, also picks the set (hv_ijc_set), so each address
+    /* The tag, VA ^ salt, also picks the set (hv_ijc_index), so each address
        space's copy of shared library code gets its own slots. */
     uint32_t salt = HV_CPU_IJC_SALT + 8 * (e->flags & HV_BLOCK_EL1);
     put(e, LDR_X(6, 28, salt));
-    put(e, 0xca000000u | 6 << 16 | 15 << 5 | 15);           /* eor x15, x15, x6: the tag */
+    put(e, 0xca000000u | 6 << 16 | (uint32_t)src << 5 | 15); /* eor x15, src, x6: the tag */
     put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
     put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
     put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_SET_BITS - 1));       /* ubfx x7, x7, #2, #set bits: the set */
     put(e, LDR_X(6, 28, HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1))));
     put(e, ADD_LSL(6, 6, 7, HV_IJC_SET_SHIFT));
-    put(e, LDR_X(7, 6, 0));                                 /* way 0's tag */
+    put(e, LDP_X(7, 6, 6, 0));                              /* way 0: x7 = tag, x6 = target in one load */
     put(e, 0xca000000u | 15 << 16 | 7 << 5 | 7);            /* eor x7, x7, x15 */
     uint32_t to_way1 = e->n;
     put(e, CBNZ_X(7));
-    put(e, LDR_X(6, 6, 8));
     put(e, BR_X(6));                                        /* hit: x0, x1 are the guest's */
     if (!p0) cold_on(e);
     link_here(e, to_way1, p0);
-    /* Cache miss: the shared thunk checks way 1, resolves or exits, and saves
-       guest x30 first. x6 is the set pointer, x15 the tag; x7 is free. */
+    /* Cache miss: way 0's load overwrote the set pointer in x6, so recompute it from the
+       tag in x15; the shared thunk checks ways 1..7, resolves or exits, and saves guest
+       x30 first. x7 is free. */
+    put(e, 0xca400000u | 15 << 16 | 16 << 10 | 15 << 5 | 7); /* eor x7, x15, x15, lsr #16 */
+    put(e, 0xca400000u | 15 << 16 | 46 << 10 | 7 << 5 | 7);  /* eor x7, x7, x15, lsr #46 */
+    put(e, UBFM_X(7, 7, 2, 2 + HV_IJC_SET_BITS - 1));
+    put(e, LDR_X(6, 28, HV_CPU_IJC_TAB + 8 * (e->flags & (HV_IJC_TABLES - 1))));
+    put(e, ADD_LSL(6, 6, 7, HV_IJC_SET_SHIFT));
     put(e, STR_X(30, 28, HV_CPU_X(30)));
     put_adr_pool(e, 30, info);
     {
@@ -489,6 +494,7 @@ static void put_ijc_jump(Emit *e, int check) {
     if (check) {
         /* exit_req seen before the lookup: leave at the target VA in x15, in mode 1. */
         link_here(e, to_exit, p0);
+        if (src != 15) put(e, MOV_X(15, src));
         put_adr_pool(e, 7, info);
         uint32_t at = e->n;
         put(e, B_OP);
@@ -496,6 +502,8 @@ static void put_ijc_jump(Emit *e, int check) {
     }
     if (!p0) cold_off(e);
 }
+
+static void put_ijc_jump(Emit *e, int check) { put_ijc_jump_reg(e, check, 15); }
 
 /* A direct branch to another page through hv_xjump_thunk (the cache lookup in
    one shared copy): a BR, so the CPU's own stack of return addresses gets nothing it
@@ -1075,17 +1083,32 @@ static int go_on(Emit *e, uint64_t pc) {
        mov  x30, x6
        ldr  x6, [x28, #salt]
        eor  x6, x6, x30
-       str  x6, [x7, #0]                                                */
+       str  x6, [x7, #0]
+   when x15 is free, the pair goes in one 16-byte store instead: mov x15, x30 / ldr x30,
+   =return address / ... / stp x6, x15, [x7]. */
 static int use_ras(const Emit *e) {
     return !hv_knob[HV_K_NO_RAS] && !e->no_ijc; /* HV_NO_RAS: every return through the indirect-branch cache */
 }
 
-static void put_call(Emit *e, uint64_t ret) {
+static void put_call(Emit *e, uint64_t ret, int x15_live) {
     uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
     uint32_t to_l = e->n;
     put(e, 0x94000000u); /* bl L */
     put_branch_exit(e, ret, 1);
     patch_branch(&e->w[to_l], (int64_t)e->n - to_l);
+    if (!x15_live) {
+        /* x15 is free: save H in it and write {tag, H} with one 16-byte store (x7 is the entry's
+           exact address, so the STP offset is 0). */
+        put(e, MOV_X(15, 30));                                            /* x15 = H */
+        put_lit(e, 30, ret);                                              /* x30 = guest return address */
+        put(e, UBFM_X(7, 30, 2, 2 + HV_RET_BITS - 1));                    /* ubfx x7, x30, #2, #bits */
+        put(e, ADD_LSL(7, 28, 7, 4));
+        put(e, 0x91400000u | (tab >> 12) << 10 | 7 << 5 | 7);             /* add x7, x7, #tab, lsl #12 */
+        put(e, LDR_X(6, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
+        put(e, 0xca000000u | 30 << 16 | 6 << 5 | 6);                      /* eor x6, x6, x30 */
+        put(e, STP_X(6, 15, 7, 0));
+        return;
+    }
     put_lit(e, 6, ret);                                                   /* x6 = guest return address */
     put(e, UBFM_X(7, 6, 2, 2 + HV_RET_BITS - 1));                         /* ubfx x7, x6, #2, #bits */
     put(e, ADD_LSL(7, 28, 7, 4));
@@ -1103,9 +1126,9 @@ static void put_call(Emit *e, uint64_t ret) {
    every RET block. */
 static void put_return(Emit *e) {
     uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
-    put(e, UBFM_X(7, 30, 2, 2 + HV_RET_BITS - 1));                        /* ubfx x7, x30, #2, #bits */
-    put(e, ADD_LSL(7, 28, 7, 4));
-    put(e, 0x91400000u | (tab >> 12) << 10 | 7 << 5 | 7);                 /* add x7, x7, #tab, lsl #12 */
+    put(e, 0x91400000u | (tab >> 12) << 10 | 28 << 5 | 7);                /* add x7, x28, #tab, lsl #12 (parallel with ubfx) */
+    put(e, UBFM_X(6, 30, 2, 2 + HV_RET_BITS - 1));                        /* ubfx x6, x30, #2, #bits */
+    put(e, ADD_LSL(7, 7, 6, 4));
     put(e, 0xa9400000u | 6 << 10 | 7 << 5 | 15);                          /* ldp x15, x6, [x7] */
     put(e, LDR_X(7, 28, HV_CPU_RET_SALT + 8 * (e->flags & HV_BLOCK_EL1)));
     put(e, 0xca000000u | 30 << 16 | 7 << 5 | 7);                          /* eor x7, x7, x30 */
@@ -1182,7 +1205,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
         uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
         if (insn >> 31) {
-            if (use_ras(e)) put_call(e, pc + 4);
+            if (use_ras(e)) put_call(e, pc + 4, 0);
             else put_const_kind(e, 30, pc + 4, POD_PC);
         }
         put_branch_exit(e, target, 1);
@@ -1245,13 +1268,15 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
         put_return(e);
         return;
     }
+    int src = 15;
     if (is_stolen(rn)) put(e, LDR_X(15, 28, slot_of(rn)));
-    else put(e, MOV_X(15, rn));                             /* 31 is XZR here */
+    else if (opc == 1 && rn == 30) put(e, MOV_X(15, 30));   /* BLR x30: save before put_call overwrites x30 */
+    else src = rn;                                          /* 31 is XZR here; skip hot mov x15, rn */
     if (opc == 1) {                                         /* BLR: after reading Rn */
-        if (use_ras(e)) put_call(e, pc + 4);
+        if (use_ras(e)) put_call(e, pc + 4, src == 15);
         else put_lit(e, 30, pc + 4);
     }
-    put_ijc_jump(e, 1);
+    put_ijc_jump_reg(e, 1, src);
 }
 
 /* Loads and stores. A, T and U are borrowed host registers: A holds the guest
@@ -2408,10 +2433,10 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
             put(e, 0x36000000u | (15u << 19) | 6); /* tbz x6, #15, ool (UCT) */
             put_ool(e, (Ool){.kind = OOL_MRS, .pc = pc, .insn = insn});
             uint32_t slow = e->nool - 1;
-            put_const_to(e, rt, HV_CTR_EL0);
+            put_const_to(e, rt, hv_ctr_el0());
             e->ool[slow].join = e->n;
         } else {
-            put_const_to(e, rt, HV_CTR_EL0);
+            put_const_to(e, rt, hv_ctr_el0());
         }
         return 1;
     case SR(3, 3, 14, 0, 0): /* CNTFRQ_EL0 */

@@ -6,6 +6,33 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Ported the applicable ideas from upstream PRs #266, #267 and #268: branch-cache and call/return code layout, AES cryptor caching, targeted GIC updates, batched virtio-blk notify, and ISA feature advertisements
+- `core/translate.c`: way 0 of the indirect-branch cache loads its tag and target with one `LDP`; a
+  way-0 miss recomputes the set pointer from the tag in the cold code before the shared thunk
+  (which checks ways 1..7 as before). `put_ijc_jump_reg` takes the register holding the target VA,
+  so BR/BLR with a non-stolen register skip the `mov x15, rn`, and `put_call` writes the return
+  entry `{tag, H}` with one 16-byte `STP` when x15 is free (a BLR x30 saves x30 in x15 first; the
+  two-`STR` form stays for that case). `put_return` computes the table base and the index in
+  parallel. `core/dispatch.c`: a block is put in the CPU's front cache when it is published, not
+  only for a one-shot plain translation. Emitted words changed, so `__TIMESTAMP__` refuses
+  translation caches of older builds as usual.
+- `core/classify.c`, `core/sysreg.c`, `core/sysreg.h`: CFINV is copied to the host (FEAT_FlagM is
+  advertised and runs natively); ID_AA64PFR1 (BT), ID_AA64ISAR0 (TLBIRANGE), ID_AA64MMFR0 (ECV)
+  and ID_AA64MMFR2 (LSE2, TTL) are advertised; CTR_EL0.DIC is set when IC IVAU drops nothing
+  (`hv_ctr_el0`) and the inline CTR_EL0 read uses it too. `read_reg` no longer reads the counter
+  for registers that do not use it.
+- `devices/aes.c`, `devices/aes.h`, `devices/vmapple.c`: a DATA command reuses a cached
+  `CCCryptorRef` per [key context][encrypt][cbc] instead of a one-shot `CCCrypt` per command;
+  the cryptors are released when that context's key changes (`drop_cryptors`) and at teardown
+  (`hv_aes_free`), a CBC one is reset to the context's IV before each job, unaligned lengths are
+  refused rather than buffered into the next command, and `update_irq` skips the GIC call when the
+  line is unchanged. The cached pointers sit after the snapshot's AES section, like the scratch
+  buffer before them (so `sizeof(HvAes)` moves the snapshot fingerprint as it did then).
+- `devices/gicv3.c`: an SPI level change or MSI pend refreshes only the target CPU's line and
+  best-SPI keys instead of rescanning every CPU. `devices/virtio_blk.c`: `notify` pops the whole
+  available batch and publishes `submitted` once under the lock.
+- All 25 host tests pass (`make test`).
+
 ### A chain committed into the segment being taken back after its scan is undone at the translation lock
 - The 2026-12-29 field log (build 0.3.5 (101) 4da021a568d8, macOS Sequoia on Mac14,2, 1 GB JIT region
   with a 512 MB pin tier, 4 CPUs) crashed `signal 11 in translated code`: pc rx+0x1f200474 -- segment

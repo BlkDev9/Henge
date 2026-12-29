@@ -1265,10 +1265,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b->next = m->hash[h];
     if (b->next) b->next->hash_prev = (uint32_t)(b - m->blocks) + 1;
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
-    if (once) {
-        cpu->nogroup_once = 0;
-        front_put(cpu, jc, j, va, b); /* the front cache may still name the grouped block this replaces */
-    }
+    front_put(cpu, jc, j, va, b); /* the front cache may name the block this replaces, or another VA's */
+    if (once) cpu->nogroup_once = 0;
     /* Its plan was kept by placement (record_plan), which is the only place that has the words. */
     hv_tr_unlock(m);
     /* The page unit pass (core/translate.c, HV_UNIT): once, when this translation made the page carry

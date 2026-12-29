@@ -203,9 +203,10 @@ static void *worker(void *opaque) {
 /* CPU thread: hand everything the driver made available to the worker, while the ring has room. */
 static void notify(HvVirtio *v, int q) {
     HvVirtioBlk *b = v->dev;
+    uint32_t next = b->submitted;
     int any = 0;
-    while (b->submitted - b->published < HV_VBLK_RING) {
-        HvVblkReq *r = &b->ring[b->submitted % HV_VBLK_RING];
+    while (next - b->published < HV_VBLK_RING) {
+        HvVblkReq *r = &b->ring[next % HV_VBLK_RING];
         int got = hv_virtq_pop(v, q, &r->e);
         if (got < 0) {
             /* A chain this model cannot follow (too many segments, or outside
@@ -220,12 +221,15 @@ static void notify(HvVirtio *v, int q) {
         }
         if (got == 0) break;
         r->q = q;
-        pthread_mutex_lock(&b->mu);
-        __atomic_store_n(&b->submitted, b->submitted + 1, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&b->mu);
+        next++;
         any = 1;
     }
-    if (any) pthread_cond_broadcast(&b->cv);
+    if (any) {
+        pthread_mutex_lock(&b->mu);
+        __atomic_store_n(&b->submitted, next, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&b->cv);
+        pthread_mutex_unlock(&b->mu);
+    }
 }
 
 void hv_virtio_blk_drain(HvVirtioBlk *b) {

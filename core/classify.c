@@ -39,6 +39,7 @@ static HvInsnKind classify_system(uint32_t insn) {
             (void)op2;
             return HV_INSN_BARRIER;
         }
+        if (insn == 0xd500401fu) return HV_INSN_COPY; /* CFINV (FEAT_FlagM) */
         if (l == 0 && crn == 4) return HV_INSN_SYSREG; /* MSR (immediate) to PSTATE */
         if (l == 0 && crn == 1 && op1 == 3 && (insn & 0x1f) == 0x1f) {
             /* WFET, WFIT (FEAT_WFxT) live in CRn=1. */

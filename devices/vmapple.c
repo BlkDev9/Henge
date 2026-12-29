@@ -536,7 +536,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     free(b->rtc);
     free(b->gpio);
     free(b->bdif);
-    free(b->aes);
+    hv_aes_free(b->aes);
     free(b->ctrr);
     free(b->sealed);
     free(b->cfg);
