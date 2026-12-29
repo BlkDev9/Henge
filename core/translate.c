@@ -135,6 +135,7 @@ typedef struct {
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
     uint32_t place_seg;
+    uint32_t place_cold_off; /* the last placement's cold part, as a JIT word offset (~0: flat, none) */
     uint32_t pool_at;    /* where the literal pool is, in the cold part */
     uint32_t flags;
     int place_pinned;    /* the last placement went to the pinned tier */
@@ -3512,6 +3513,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     }
     e->place_pinned = pin;
     e->place_seg = pin ? HV_JIT_PIN_SEG : (m->jit.seg_words ? chunk.seg : 0u);
+    e->place_cold_off = e->flat ? ~0u : (uint32_t)((size_t)(cold - m->jit.base));
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         uint8_t kind = e->rel[k].from_cold;
@@ -3696,6 +3698,7 @@ static int preplace_publish(HvMachine *m, HvRam *ram, uint64_t pg, HvBlock *nb, 
     HvBlock *dst = hv_alloc_block_in_seg(m, seg);
     if (dst) {
         *dst = *nb;
+        m->block_cold[dst - m->blocks] = hv_translate_placed_cold(); /* the placed-code image reads it (core/jit_image.c) */
         m->nblocks++;
         m->stats.translations++;
         m->stats.aot_placed++;
@@ -3939,6 +3942,7 @@ static int hv_translate_unit_try_impl(HvMachine *m, uint32_t cpu_index, uint64_t
                 HvBlock *dstb = hv_alloc_block_in_seg(m, seg);
                 if (dstb) {
                     *dstb = nb[nplaced];
+                    m->block_cold[dstb - m->blocks] = hv_translate_placed_cold(); /* the placed-code image reads it (core/jit_image.c) */
                     m->nblocks++;
                     m->stats.translations++;
                     dstb->next = m->hash[hh];
@@ -4020,6 +4024,25 @@ void hv_translate_page_async(HvMachine *m, const HvPageJob *job) {
 }
 
 uint32_t hv_translate_placed_seg(void) { return E.place_seg; }
+/* The last placement's cold part as a JIT word offset (~0: flat, none): what the placed-code image's
+   capture records beside the block (core/jit_image.c), whose restore writes it back. Read before
+   the next placement on this thread. */
+uint32_t hv_translate_placed_cold(void) { return E.place_cold_off; }
+
+/* One exit slot, for the placed-code image's restore: the same allocation placement's emit takes
+   (~0 when there are none, which leaves the block to its plan). */
+uint32_t hv_translate_take_slot(HvMachine *m) { return slot_take(m); }
+
+/* The host addend a cross-page exit chains with, as placement computes it for a replayed plan
+   (core/translate.c): what the restore's slots carry for exits to another page. */
+uint64_t hv_translate_cross_addend(HvMachine *m, uint32_t flags, uint64_t target) {
+    return cross_addend(m, flags, target);
+}
+
+/* The shared chunk trampoline and its length (core/translate.c): the words a chunk starts with,
+   which the placed-code image's restore writes at each chunk it puts blocks back into. */
+const uint32_t *hv_chunk_tramp(void) { return chunk_tramp; }
+size_t hv_chunk_tramp_count(void) { return CHUNK_TRAMP_WORDS; }
 
 void hv_translate_discard_slots(HvMachine *m) {
     Emit *e = &E;

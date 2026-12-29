@@ -124,6 +124,40 @@ build of 2026-12-29, dyld's 36,065 `__text` blocks): the cold block costs about
 so placement and its exits are most of what remains of a warm block's first
 touch, which is what a plan replay already removed the decoding from.
 
+### The placed-code image
+
+`HV_JIT_IMAGE` (`core/jit_image.c`) goes one step further than the plans: what
+the code cache *placed* is kept across boots, at the offsets it was written
+to. At a save (the timer, the app going away, the machine ending — every caller
+of the translation cache's dump), the live blocks are walked out of the hash in
+batches under the translation lock, each block's plan is read under the cache's
+lock for what the restore cannot see in the placed words (the pool's kinds, the
+sites, the branch records), and the block's words go into `<cache path>.jit`
+beside the ring's own state — the writer's position, the oldest code kept, the
+segments' map, epochs and stamps. The file is refused whole when the emitter's
+fingerprint differs or the region's geometry (size, segments, pinned tier,
+`HV_JIT_CAP` limit) is not what it was written for; every block is refused
+singly when its page no longer holds the bytes it was made from.
+
+The restore rides the stop-the-world flush. The ask is posted the moment this
+boot's text anchor is found (`host/legacy_vmm.c`) — the one point where the
+slide to the recording boot is known — and at the next flush, with every CPU
+parked and the region reset, the blocks go back: each at its recorded JIT word
+offset (the chunk trampolines go back where the blocks' own branches to their
+chunk's loaders name them), the pool rebuilt for this boot (host pointers from
+this boot's mappings, guest addresses moved by the anchor slide, a user mapping
+that moved leaving its blocks to their plans), fresh slot numbers written into
+the stubs and the slots' side state filled as placement fills it, and the exits
+re-chained exactly as placement chains them — same-page exits to blocks that are
+here now, the page units' links within their own segment, everything else left
+on its stub. Then one instruction-cache pass over the extent, and the ring
+continues after it. What this removes is the ~420-550 ns a warm block's first
+touch costs past the lookup (the stage-1' number above): no per-block placement,
+no per-block pool move, no per-block cache maintenance — one copy of the words
+and one barrier for all of them. A block that cannot be restored — its page
+changed, its slots are gone, its mapping has no anchor — is left out, and its
+plan replays as before; nothing falls back on luck.
+
 ### Deferred TLB acknowledgement, the async page pass, and fast device reads
 
 `HV_TLBI_DEFER` moves the wait for a broadcast TLBI's remote acknowledgements from

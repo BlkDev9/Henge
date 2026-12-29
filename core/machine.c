@@ -6,6 +6,7 @@
 #include <os/os_sync_wait_on_address.h>
 #include <pthread/qos.h>
 #include <TargetConditionals.h>
+#include <arm_acle.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -14,6 +15,7 @@
 
 #include "amx.h"
 #include "anchor.h"
+#include "jit_image.h"
 #include "mmu.h"
 #include "proc_scan.h"
 #include "sysreg.h"
@@ -35,7 +37,7 @@ static void page_async_start(HvMachine *m);
 int hv_knob[HV_K_COUNT];
 /* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
 static int sync_boost_on;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT", "HV_AOT", "HV_ASYNC", "HV_TLBI_DEFER"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT", "HV_AOT", "HV_ASYNC", "HV_TLBI_DEFER", "HV_JIT_IMAGE"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -64,6 +66,12 @@ static void knobs_init(void) {
        next guest DSB (hv_tlbi_defer_sync; the translated DSB reads HvCpu.tlbi_pend inline and takes
        HV_OP_BARRIER only when something is pending). On unless asked off. */
     if (!getenv("HV_TLBI_DEFER")) hv_knob[HV_K_TLBIDEFER] = 1;
+    /* HV_JIT_IMAGE: the placed-code image (core/jit_image.c) -- the previous boot's placed words go
+        back at the offsets they were written at, under the translation cache's plans. A runtime
+        choice (nothing in the emitter changes); off unless asked in the core build, on in the app's
+        Engine settings, like HV_AOT. Capture needs a recording translation cache, whose plans carry
+        the pool's kinds and the sites the restore rebuilds from. */
+    if (!getenv("HV_JIT_IMAGE")) hv_knob[HV_K_IMAGE] = 0;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
     /* HV_SWITCH_FLUSH=2 (the checked skip): a local TLBI VMALLE1 within 20 us of a TTBR0 change is left out, one
        skip in 128 verified first with hv_tlb_check_all and the flush done if anything it kept no longer matches.
@@ -573,6 +581,8 @@ static uint64_t trans_cache_fingerprint(HvMachine *m) {
     return fp;
 }
 
+uint64_t hv_machine_cache_fingerprint(HvMachine *m) { return trans_cache_fingerprint(m); }
+
 static int init_rest(HvMachine *m) {
     hv_amx_init(); /* HV_AMX: whether this host runs Apple's matrix instructions, once */
     qos_init(m);
@@ -669,6 +679,8 @@ static int init_rest(HvMachine *m) {
     m->nblock_chunks = m->max_blocks / m->block_chunk;
     m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
     if (!m->blocks) return -1;
+    m->block_cold = calloc(m->max_blocks, sizeof *m->block_cold);
+    if (!m->block_cold) return -1;
     m->chunk_len = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_len);
     m->chunk_seg = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_seg);
     m->chunk_next = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_next);
@@ -1374,6 +1386,19 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
             (unsigned long long)tc->spill_hits, (unsigned long long)tc->promoted, tc->evicted,
             (unsigned long long)tc->gate_spilled, (unsigned long long)tc->gate_dropped,
             (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
+    /* The placed-code image beside it (HV_JIT_IMAGE, core/jit_image.c): what this boot placed, at
+       the offsets it placed it, for the next boot to put back at the stop the anchor asks for. */
+    if (hv_knob[HV_K_IMAGE]) {
+        size_t plen = strlen(path);
+        char *ipath = malloc(plen + 5);
+        if (ipath) {
+            memcpy(ipath, path, plen);
+            memcpy(ipath + plen, ".jit", 5);
+            if (hv_jit_image_save(m, ipath, trans_cache_fingerprint(m)) != 0)
+                fprintf(stderr, "hengevm: jit image: not written (%s)\n", ipath);
+            free(ipath);
+        }
+    }
     return 0;
 }
 
@@ -1391,6 +1416,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].xhead);
     }
     free(m->blocks);
+    free(m->block_cold);
     free(m->chunk_len);
     free(m->chunk_seg);
     free(m->chunk_next);
@@ -1800,20 +1826,43 @@ void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
         if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
 }
 
-static uint64_t page_hash(const uint8_t *page) {
+/* Whether a code page is still the bytes its translations were noted from (HV_CODE_CHECK).
+   The value is runtime-only -- the code_hash array is never written to a file, and both the note
+   and the check call this -- so the shape is free to change. It was one serial multiply chain:
+   2048 dependent rounds a 16 KB page, latency-bound at ~2.5 us, paid at every page note (the
+   first translation of the page) and by every hv_code_check_all over every code page. The host's
+   CRC32 unit takes the same bytes at 8 an instruction, and four interleaved chains hide its
+   latency: ~0.50 us a page on the build Mac (build/bench_code_hash), 5.1x, and still compute
+   rather than memory bound (~33 GB/s). The four-chain FNV form the change considered first
+   measured ~0.65 us (3.9x). crc32cx needs Armv8.1; the CFLAGS floor this project builds for is
+   A14/M1, which has it. A word's change is caught by the one chain it feeds; the fold's collisions
+   are the detector's false negatives, which the 64-bit chain had too. */
+uint64_t hv_code_hash_page(const uint8_t *page) {
     const uint64_t *w = (const uint64_t *)page;
-    uint64_t h = 0x9e3779b97f4a7c15ull;
-    for (size_t i = 0; i < (1u << HV_TLB_PAGE_BITS) / 8; i++) h = (h ^ w[i]) * 0x100000001b3ull + (h >> 29);
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    size_t n = (1u << HV_TLB_PAGE_BITS) / 8, i = 0;
+    for (; i + 4 <= n; i += 4) {
+        a = __crc32cd(a, w[i + 0]);
+        b = __crc32cd(b, w[i + 1]);
+        c = __crc32cd(c, w[i + 2]);
+        d = __crc32cd(d, w[i + 3]);
+    }
+    for (; i < n; i++) a = __crc32cd(a, w[i]);
+    uint64_t h = ((uint64_t)a << 32) ^ b ^ ((uint64_t)c << 16) ^ ((uint64_t)d << 48);
     return h | 1; /* 0: not noted */
 }
 
 void hv_code_check_note(HvRam *ram, uint64_t pg) {
-    if (ram->code_hash && pg < ram->npages) __atomic_store_n(&ram->code_hash[pg], page_hash(ram->host + (pg << HV_TLB_PAGE_BITS)), __ATOMIC_RELAXED);
+    if (ram->code_hash && pg < ram->npages)
+        __atomic_store_n(&ram->code_hash[pg], hv_code_hash_page(ram->host + (pg << HV_TLB_PAGE_BITS)), __ATOMIC_RELAXED);
 }
 
-void hv_code_check_all(HvMachine *m) {
+/* Re-hash every code page and say which of them changed since they were noted (HV_CODE_CHECK:
+   a page whose translations were kept but whose bytes moved under them). Returns the number of
+   pages whose hash moved -- the tests assert on it. */
+uint64_t hv_code_check_all(HvMachine *m) {
     static int told;
-    uint64_t checked = 0;
+    uint64_t checked = 0, changed = 0;
     for (int i = 0; i < m->nram; i++) {
         HvRam *r = &m->ram[i];
         if (!r->code_hash) continue;
@@ -1821,9 +1870,10 @@ void hv_code_check_all(HvMachine *m) {
             if (!r->code_pages[pg] || !r->code_hash[pg]) continue;
             checked++;
             const uint8_t *page = r->host + (pg << HV_TLB_PAGE_BITS);
-            uint64_t h = page_hash(page);
+            uint64_t h = hv_code_hash_page(page);
             if (h == r->code_hash[pg]) continue;
             r->code_hash[pg] = h;
+            changed++;
             if (told++ >= 100) continue;
             const uint32_t *w = (const uint32_t *)page;
             uint32_t ff = 0;
@@ -1841,6 +1891,7 @@ void hv_code_check_all(HvMachine *m) {
         fprintf(stderr, "hengevm: code check: %llu code pages checked at flush %llu\n", (unsigned long long)checked,
                 (unsigned long long)m->stats.block_flushes);
     }
+    return changed;
 }
 
 HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {

@@ -858,6 +858,19 @@ static int ret_user_drop_remote(HvCpu *cpu, int asid) {
     return ret_user_drop_cid_remote(cpu, cid);
 }
 
+/* Empty both halves of the return tables the cheap way: the kernel half gets a new salt and the
+   user half a new global generation, which re-keys every tag (a tag is VA ^ ret_salt) without
+   touching the 8 MB of tables. A lookup under the new salt misses every entry of the old one --
+   the same lazy clear a whole-regime TLBI already does -- and the tables refill as returns
+   happen, so an eviction's begin and its last visit stop for microseconds instead of memsetting
+   32 MB. Where a generation is near running out, or no process is current (the user salt then
+   names no generation a bump would re-key), the ordinary clear runs instead. */
+void hv_ret_evict_clear(HvCpu *cpu) {
+    ret_new(cpu, 1);              /* kernel half: new salt (a full clear when the salts run out) */
+    if (cpu->ijc_salt[0] >> 48) ret_user_drop_all_local(cpu);
+    else ret_user_clear(cpu);     /* no process is current: the user half's salt names nothing to re-key */
+}
+
 /* Point the user return tables at the process now current: its id is the top 16 bits of
    ijc_salt[0], its generation is ret_gen[cid] and the global generation is ret_gen_all. Switching
    away and back restores the same salt, so its return entries answer again; a different process's

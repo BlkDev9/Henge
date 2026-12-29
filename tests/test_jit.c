@@ -657,6 +657,7 @@ static int test_evict_skips_spares(void) {
 static int test_evict_late_chain(void) {
     static HvMachine m;
     if (hv_machine_init(&m, 4u << 20)) return 1;
+    setenv("HV_EVICT_SWEEP", "1", 1); /* this test is the net's own: the sweep is off unless asked */
     m.evict_slice_us = 0; /* one visit */
     hv_jit_ring(&m.jit, 4);
     size_t seg = m.jit.seg_words;
@@ -682,6 +683,7 @@ static int test_evict_late_chain(void) {
         bad |= m.evict_state != 0 || m.slots[0] != 0 || m.slot_tseg[0] != 0 || m.jit.base[site - m.jit.base] != back;
         bad |= m.stats.evict_unchained != 0; /* the late one is not the scan's */
     }
+    unsetenv("HV_EVICT_SWEEP");
     hv_machine_free(&m);
     printf("an exit chained into the segment after its tags were scanned: %s\n", bad ? "FAIL" : "ok");
     return bad;
@@ -693,6 +695,7 @@ static int test_evict_late_chain(void) {
 static int test_evict_untagged(void) {
     static HvMachine m;
     if (hv_machine_init(&m, 4u << 20)) return 1;
+    setenv("HV_EVICT_SWEEP", "1", 1); /* the net's own test */
     m.evict_slice_us = 0; /* one visit */
     hv_jit_ring(&m.jit, 4);
     size_t seg = m.jit.seg_words;
@@ -721,6 +724,7 @@ static int test_evict_untagged(void) {
             bad |= m.slots[k] != 0 || m.slot_tseg[k] != 0 || m.jit.base[s - m.jit.base] != back;
         }
     }
+    unsetenv("HV_EVICT_SWEEP");
     hv_machine_free(&m);
     printf("an exit whose slot's tag lost the segment is unchained by its value: %s\n", bad ? "FAIL" : "ok");
     return bad;
@@ -732,6 +736,7 @@ static int test_evict_untagged(void) {
 static int test_evict_late_sweep_slices(void) {
     static HvMachine m;
     if (hv_machine_init(&m, 4u << 20)) return 1;
+    setenv("HV_EVICT_SWEEP", "1", 1); /* the net's own test */
     m.evict_slice_us = 0; /* only the slot count slices this test */
     hv_jit_ring(&m.jit, 4);
     size_t seg = m.jit.seg_words;
@@ -758,6 +763,7 @@ static int test_evict_late_sweep_slices(void) {
         bad |= m.slots[300] != 0 || m.slot_tseg[300] != 0 || m.slots[301] != 0;
         bad |= m.jit.base[site - m.jit.base] != back;
     }
+    unsetenv("HV_EVICT_SWEEP");
     hv_machine_free(&m);
     printf("a late sweep over many slots is sliced across visits: %s\n", bad ? "FAIL" : "ok");
     return bad;
@@ -793,13 +799,45 @@ static int test_evict_return(void) {
     for (int k = 0; k < 2; k++) {
         uint32_t idx = (uint32_t)(ret[k] >> 2) & ((1u << HV_RET_BITS) - 1);
         const uint64_t *ent = (const uint64_t *)(cpu.ret_tab[flags[k] & (HV_IJC_TABLES - 1)] + (size_t)idx * 16);
-        bad |= ent[0] != 0 || ent[1] != 0;
+        /* Both halves were re-keyed, not cleared: the entry's old tag no longer answers under the
+           salt in force now (the host address stays until the slot is refilled). A half whose
+           generation ran out, or whose salt named no generation to bump, was cleared outright --
+           a zero tag does not answer either, so the one check covers both shapes. */
+        bad |= (ent[0] ^ cpu.ret_salt[flags[k] & HV_BLOCK_EL1]) == ret[k];
     }
-    uint64_t want_user = cpu.ijc_salt[0] & 0xffff000000000000ull;
-    bad |= want_user == 0 || cpu.ret_salt[0] != want_user || cpu.ret_salt[1] != 1ull << 48;
+    bad |= (cpu.ret_salt[1] >> 48) < 3; /* the kernel half moved on: at the begin and at the last visit */
     hv_machine_free(&m);
-    printf("an eviction clears the return tables again before it hands the segment back (%d visits): %s\n", visits,
+    printf("an eviction re-keys the return tables again before it hands the segment back (%d visits): %s\n", visits,
            bad ? "FAIL" : "ok");
+    return bad;
+}
+
+/* The last visit's slot sweep is a correctness net, off unless asked: every writer moves a slot's
+   value and its tag together (chain and placement set both, unchain, invalidation and the drain
+   clear both), so at handover a slot whose value names the segment without its tag is a bug, not
+   work -- 36 evictions of the Sequoia log swept ~216M slot-checks and caught nothing. Off, the
+   eviction counts what it skipped; the env runs the net, which undoes the same exits. */
+static int test_evict_sweep_gate(void) {
+    static HvMachine m;
+    unsetenv("HV_EVICT_SWEEP");
+    if (hv_machine_init(&m, 1u << 20)) return 1;
+    m.evict_slice_us = 0; /* one visit */
+    hv_jit_ring(&m.jit, 4);
+    m.slots[0] = 0xffffffffu;
+    hv_slot_target_insert(&m, 0, 0, 0);
+    m.nslots = 1;
+    hv_evict_blocks(&m);
+    int bad = m.stats.evict_sweep_skipped != 1 || m.stats.evict_unchained != 1 ||
+              m.slots[0] != 0 || m.slot_tseg[0] != 0;
+    m.slots[0] = 0xffffffffu;
+    hv_slot_target_insert(&m, 1, 0, 0);
+    setenv("HV_EVICT_SWEEP", "1", 1);
+    hv_evict_blocks(&m);
+    bad |= m.stats.evict_sweep_skipped != 1 || m.stats.evict_unchained != 2 ||
+           m.slots[0] != 0 || m.slot_tseg[0] != 0;
+    unsetenv("HV_EVICT_SWEEP");
+    hv_machine_free(&m);
+    printf("the eviction sweep is a net the env asks for: %s\n", bad ? "FAIL" : "ok");
     return bad;
 }
 
@@ -1081,7 +1119,7 @@ int main(void) {
     m.trace = getenv("HV_TRACE") != NULL;
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
                  test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() +
-                 test_evict_late_sweep_slices() + test_evict_return() + test_replayed_chain() +
+                 test_evict_late_sweep_slices() + test_evict_sweep_gate() + test_evict_return() + test_replayed_chain() +
                  test_plain_pool() + test_cross_slide_replay() + test_cross_slide_returns();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {

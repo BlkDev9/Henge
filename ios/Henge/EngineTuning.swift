@@ -90,6 +90,9 @@ enum EngineTuning {
             Knob(name: "HV_ASYNC", title: "Place a page's starts off the CPU thread",
                  detail: "Runs that page pass (the unit pass, or the cached starts the switch above places) on a worker thread at utility class instead of on the Mac's own CPU thread, so an app launch does not stall the vCPU while a page's other starts are placed. The blocks and words are the same; a pass the worker has not reached yet still translates each block on demand.",
                  on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_JIT_IMAGE", title: "Keep the placed code across boots",
+                 detail: "Saves what the code cache placed at the end of a session -- each block's words at the offsets they were written to -- and puts it back when the Mac's kernel has been found, so a block that was placed last session is in the cache this one without being placed again. Exits that cannot be re-chained this boot stay on their stubs, and a block whose page no longer holds the bytes it was made from is left to its plan. Needs the translation cache.",
+                 on: "1", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Memory and TLB", symbol: "memorychip", knobs: [
             Knob(name: "HV_WC", title: "Remember page-table walks",

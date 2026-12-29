@@ -1116,6 +1116,9 @@ static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const Hv
         memset(c->arena + at, 0, need);
         plan_write(c->arena + at, p);
     } else {
+        /* A warm spill replay already succeeded. Don't scan or rebuild the arena under
+           the cache lock just to keep a second copy. */
+        if (used && c->warm) return -1;
         /* Making room may write the plans it drops into the spill, and the plan being added can be
            one of those: a plan the spill handed back and the replay is promoting views its record
            there, and the ring appending what the arena drops wraps over its oldest records. So the

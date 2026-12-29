@@ -6,6 +6,136 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The code-check page hash on the CRC32 unit: four crc32cx chains instead of a serial multiply chain
+- `page_hash` (`core/machine.c`, now `hv_code_hash_page`) hashed each 16 KB code page with one
+  serial multiply chain -- 2048 dependent rounds, each `h = (h ^ w) * 0x100000001b3 + (h >> 29)`
+  waiting on the last -- which is latency-bound work the compiler cannot vectorize: measured
+  ~2.53 us a page on the build Mac (build/bench_code_hash, Apple Silicon, the engine's own
+  `-mcpu=apple-a14`). It runs at every code-page note (`hv_code_check_note`: the first translation
+  of a page, so `HV_PRECACHE`/`HV_AOT`'s per-launch pre-placement pays it dozens of times) and in
+  `hv_code_check_all` over every code page at every flush where `HV_CODE_CHECK` is on.
+- The host's CRC32 unit takes the same bytes at 8 an instruction. Four interleaved `crc32cx`
+  chains hide its latency: **~0.50 us a page, 5.1x, ~33 GB/s -- still compute-bound, not memory
+  bound**. The four-accumulator FNV form the change considered first measured ~0.65 us (3.9x);
+  the CRC32 form won and is a pure drop-in. crc32cx needs Armv8.1; the floor the CFLAGS name is
+  A14/M1, which has it, so no runtime probe and no fallback path. `build/bench_code_hash` keeps
+  the four candidates on the same bytes to re-measure on another host (nothing asserted, like
+  `build/density`).
+- Safe by construction: the value is runtime-only -- `code_hash` is allocated only under
+  `HV_CODE_CHECK`, never written to a file, and the note and the check both call this one function
+  -- so the value's meaning is within one boot and the shape was free to change. Each word feeds
+  exactly one chain, so a word's change moves the fold; the fold's collisions are the detector's
+  false negatives, which the 64-bit chain had too (a hash detector, not a checksum of record).
+- `hv_code_check_all` now answers how many noted pages moved (the call sites ignore it), and
+  `hv_code_hash_page` is public for the tests. `build/test_code_hash` (new, in TESTS) holds the
+  property the detector needs: the same bytes hash the same and never 0, a word's change moves it
+  wherever the word sits, and the note/check pair answers once per change and nothing for a page
+  that was never noted. All 27 host tests pass; the iOS library builds.
+
+### The placed code persists across boots: HV_JIT_IMAGE, a placed-code image beside the translation cache
+- Item 5 of the runtime list (persistent, relocatable native code). The plans already carry what
+  the emitter wrote, and a warm block's first touch still costs ~420-550 ns replaying and placing
+  them (`build/test_aot` stage 1', dyld's 36,065 blocks; stage 0 is ~586 ns) -- the lookup, the
+  pool move, the rel patches, the slot bookkeeping, a memcpy and an instruction-cache barrier
+  each. This change keeps what placement *produced* instead: at a save (every caller of the cache's
+  dump: the 300 s timer, the app going to the background, the machine ending), the live blocks are
+  walked out of the hash in batches under the translation lock (the lock chain(), the invalidations
+  and the evictions hold, so a copied word is a settled one), each block's plan is read under the
+  cache's lock for the things placed words cannot say (the pool's kinds, the sites, the branch
+  records, the plan's own hash to check the page against), and the placed words go into
+  `<cache path>.jit` at the JIT word offsets they sit at, beside the ring's own state (used, end,
+  the segments' map, epochs and use stamps). File: `core/jit_image.c` (new), `hv_machine_trans_cache_save`
+  (`core/machine.c`) calls it; knob `HV_JIT_IMAGE` (Translation section, off in the core build, on
+  in the app's Engine settings, like `HV_AOT`); `HvMachine.block_cold` (one u32 a block: the cold
+  part's word offset, which nothing recorded before -- placement now writes it and the three
+  publish paths copy it in); byte budget `HV_JIT_IMAGE_MB` (512).
+- The restore rides stop_the_world. `hv_jit_image_ask` is posted the moment this boot's text anchor
+  is found (`host/legacy_vmm.c`), the one point where the slide from the recording boot is known;
+  it asks for a full flush, and the stop's handler runs the restore after `hv_flush_blocks` with
+  every CPU parked (`core/dispatch.c`) and the translation lock held. Each block goes back at its
+  recorded offset: the hot and cold words as placed (only a site's own word is rewritten -- an
+  unchained exit's B to its stub, recomputed from this chunk's geometry out of the rel list, since
+  the image's word may be a chain the recording boot made), the pool rebuilt for this boot (host
+  pointers from this boot's mappings, PC-built guest addresses moved by the anchor slide, a user
+  mapping that has moved leaving its blocks to their plans), fresh slot numbers written into the
+  stubs and the slots' side state filled exactly as placement's commit fills it (targets, cross-page
+  addends, the segment's slot list), exits re-chained as placement chains them (same-page exits to
+  blocks that are here now, page units' links within their own segment, the rest on their stubs),
+  the chunk trampolines written where the blocks' own loader branches name them, the pages marked
+  as code with their write protection carried into every CPU's TLB, one instruction-cache pass over
+  the extent, and the ring continues after it. `HvMachine.image_asked`/`image_done` gate it once a
+  boot; `HvStats.image_blocks`/`image_words`/`image_skip` count it; the log line says how many came
+  back, how many went to their plans and why.
+- Every block is checked before anything is written: the page must still hold the bytes the block
+  was made from (the plan's hash, as a replay checks), the mapping must have an anchor to slide by,
+  the pool's kinds must all be ones this build moves, the sites' words must read as this build's,
+  and the exits must find slots. The file is refused whole when the emitter's fingerprint (the
+  cache's own) differs or the region's geometry (size, segments, pinned tier, `HV_JIT_CAP` limit,
+  and a ring state inside them) is not what it was written for; a boot that can restore nothing
+  keeps the region as the flush left it. A block that cannot be restored is left to its plan, which
+  replays as before -- nothing falls back on luck.
+- Measured: `build/test_jit_image` (new, in TESTS) saves a machine's placed blocks, flushes,
+  restores and checks that the words come back byte for byte but for the stubs' slot numbers, the
+  dispatcher finds the restored block and re-translates nothing and replays nothing, the exits are
+  chained again, a block whose page changed is refused, and a boot whose kernel image slid re-keys
+  the restored blocks at the slid VA (the harness cannot also slide the physical page, so the
+  restored-and-re-keyed block's presence is checked and the copy of the program at the slid address
+  still runs the same answer through its plan). All 26 host tests pass; the iOS library builds.
+- Not done, said plainly: nothing of this has run on a device yet -- the knob is in the app's
+  Engine settings (on), so the next field log with a second boot on it answers whether the restored
+  blocks hold (the `jit image: restored` line) and what the boot's replay counts show; the capture
+  costs the save a few lock-held batches (a block a ~256-block batch, verified live under the lock
+  before its bytes are copied), which the save's own flash writes already dwarf; and the eager
+  restore's boot-time cost (one copy of the extent and one cache pass over it) is not yet measured
+  against the replay work it replaces -- the log line prints both sides of that (the restore's own
+  ms and the ring's resume point).
+
+### The eviction's fixed costs measured off the Sequoia log: the last-visit slot sweep is a net, not work, and the return tables and front cache re-key instead of being memset
+- The Sequoia log in this session's scratchpad (`henge.log`, macOS 15 guest, 1 GB JIT, `HV_STATS=1`)
+  says where an eviction's time goes, and it is not where the last fixes looked: over the boot's 36
+  evictions, the phases sum to scan 202 ms, blocks 67 ms, **exits 1007 ms** of 1299 ms stopped, with
+  the longest single visit 48.9 ms (the first eviction's first-touch of the per-CPU tables), and the
+  exits phase is mostly two things the log proves are not work. The drain's last visit sweeps every
+  slot the cache ever handed out (up to `HV_MAX_SLOTS`, 6 M) for a slot whose *value* still names the
+  segment after its *tag* went; it printed nothing in the whole log -- `still named/held/chained`
+  never appears -- so ~216 M slot-checks caught nothing across 36 evictions, at roughly 12-30 ms of
+  stopped CPU an eviction. And the first and last visits memset, per CPU, the 8 MB of return tables
+  (`hv_ret_clear`) and the 2 MB of front-cache entries (`jc`), twice an eviction: ~80 MB of memset
+  in stops, on tables the engine already knows how to re-key in O(1).
+- `core/dispatch.c`, `core/mmu.c`, `core/machine.h`: the sweep is behind `HV_EVICT_SWEEP` (off by
+  default; `HV_JIT_POISON`'s runs keep it) and counted when skipped (`HvStats.evict_sweep_skipped`,
+  a line under the stats line when it moves). The writer analysis that makes it a net rather than
+  work, now in the code beside the knob: chain and placement set a slot's value and its tag
+  together, unchain, invalidation and the drain clear both, all under the translation lock or
+  before the stop that begins the eviction releases the CPUs (a translate-and-publish is not
+  interruptible by a stop), so at handover a slot whose value names the segment without its tag is
+  a bug. The net's own tests (`test_evict_late_chain`, `test_evict_untagged`,
+  `test_evict_late_sweep_slices`) set the env and keep passing; a new `test_evict_sweep_gate`
+  checks the skip count and that the env runs it.
+- `hv_ret_evict_clear` (`core/mmu.c`) empties both halves of the return tables the way a
+  whole-regime TLBI already does: the kernel half's salt moves (`ret_new`) and the user half's
+  global generation moves (`ret_user_drop_all_local`), which re-keys every tag -- a tag is
+  `VA ^ ret_salt` -- without touching the 8 MB. Where a generation is near running out, or no
+  process is current (the user salt then names no generation a bump would re-key -- found by
+  `test_evict_return`'s first run), the ordinary clear runs. The front cache dies by a per-CPU
+  `jc_epoch` stamped into each entry (`front_put`, checked by `front_hit` and `lookup`) instead of
+  a 2 MB memset. Both run at the eviction's begin and its last visit; a full flush keeps the
+  ordinary clears (everything is going there anyway). `test_evict_return` now asserts the re-keyed
+  semantics -- the old tag no longer answers under the salt in force, the kernel half's salt moved
+  at begin and at the last visit -- and the tables refill as returns happen, which is what the
+  stage-1' numbers already priced: a return's refill is the raw-return path's miss, not a memset.
+- Not done from the same list, said plainly: the scan phase (202 ms over the boot, 5.4 ms an
+  eviction reading every slot's tag byte) still needs a per-segment list of incoming slots to
+  become O(incoming); the promoted-plan turn-over fix from the previous change is in but unmeasured
+  on a guest; and items 1-4 of the runtime list (multi-block compilation, memory-access fast paths,
+  direct branch linking, register residency) are already in the tree -- superblocks run blocks past
+  conditional branches (`HV_SUPERBLOCKS`, on), page units link a page's branches directly
+  (`HV_UNIT`), exits chain and calls return through the RAS tables, and the inline memory path is
+  one `LDP` tag+addend with `HV_GROUPS` batching -- so the remaining measured lever this log leaves
+  is the scan's per-slot walk, and after it the per-block translate cost itself.
+- All 25 host tests pass, including the three sweep tests under the env and the reworked
+  `test_evict_return`; the app's engine sources compile (no Swift change in this one).
+
 ### Deferred TLBI acknowledgement, async page pass, fast device loads, and the AES scratch buffer
 - `HV_TLBI_DEFER` (Memory and TLB, on): a broadcast TLBI's remote acknowledgement wait moves from the
   TLBI instruction to the guest DSB after it, where the architecture puts that completion

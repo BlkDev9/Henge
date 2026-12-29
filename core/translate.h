@@ -47,6 +47,16 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
 int hv_translate_emit_nogroup(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_placed_seg(void);
+/* The last placement's cold part as a JIT word offset (~0: flat, none), read before the next
+   placement on this thread: the placed-code image's capture records it beside the block. */
+uint32_t hv_translate_placed_cold(void);
+/* Placement's helpers, for the placed-code image's restore (core/jit_image.c): an exit slot, the
+   host addend a cross-page exit chains with, and the shared chunk trampoline every chunk starts
+   with (its length in words beside it). */
+uint32_t hv_translate_take_slot(HvMachine *m);
+uint64_t hv_translate_cross_addend(HvMachine *m, uint32_t flags, uint64_t target);
+const uint32_t *hv_chunk_tramp(void);
+size_t hv_chunk_tramp_count(void);
 /* The page pre-decode pass ("compile locally"): after a user page's first block was placed, decode
    the page's other plausible block starts -- the page's own start, every branch target within the
    page, and the word after every call and indirect branch -- and record their plans without

@@ -1066,6 +1066,11 @@ int main(void) {
         HvTransCachePlan out;
         HvTransCacheEntry rec;
         CHECK(hv_trans_cache_spill_replay(&pr, a.va, a.pa, 1, 0, pcode, 5, &out, NULL, &rec, 0) == 0);
+        pr.warm = 1;
+        CHECK(hv_trans_cache_promote_locked(&pr, &rec, &out) != 0);
+        CHECK(pr.evicted == 1 && pr.promoted == 0);
+        CHECK(hv_trans_cache_find_key(&pr, b.va, b.pa, 1, 0, NULL) >= 0);
+        pr.warm = 0;
         CHECK(hv_trans_cache_promote_locked(&pr, &rec, &out) == 0);
         CHECK(pr.promoted == 1 && hv_trans_cache_used(&pr, pr.count - 1));
         CHECK(hv_trans_cache_find_key(&pr, a.va, a.pa, 1, 0, NULL) >= 0);   /* the arena answers from now on */

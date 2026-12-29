@@ -7,6 +7,7 @@
 
 #include "machine.h"
 #include "mmu.h"
+#include "jit_image.h"
 #include "trans_cache.h"
 
 /* Account compatibility, from liukaixiang817/Henge's codex/icloud-macos15-26-27 (7fbc865). XNU's
@@ -216,6 +217,10 @@ int hv_legacy_vmm_handle(HvCpu *cpu, uint64_t pc) {
            their guest addresses moved by the difference between the two images' positions. */
         __atomic_store_n(&m->text_anchor, pc, __ATOMIC_RELEASE);
         hv_trans_cache_set_anchor(&m->trans_cache, pc);
+        /* The placed-code image (HV_JIT_IMAGE): from here the slide to the boot that recorded it
+           is known, which is what its pool values and exit targets move by. The restore runs at
+           the next stop-the-world flush, with every CPU parked (core/jit_image.c). */
+        hv_jit_image_ask(m);
     }
     return 1;
 }

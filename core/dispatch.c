@@ -13,6 +13,7 @@
 
 #include "exception.h"
 #include "anchor.h"
+#include "jit_image.h"
 #include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
@@ -61,6 +62,19 @@ static int poison_on(void) {
     static int poison = -1;
     if (poison < 0) poison = getenv("HV_JIT_POISON") != NULL;
     return poison;
+}
+
+/* Whether an eviction's last visit also sweeps every slot for a value whose tag went. Every writer
+   moves a slot's value and its tag together -- chain and placement set both, unchain, invalidation
+   and the drain clear both, under the translation lock or before the stop that begins the eviction
+   releases the CPUs (a translate-and-publish is not interruptible by a stop) -- so at handover a
+   slot whose value names the segment without its tag is a bug, not work the eviction needs: the
+   Sequoia log of 2026-12-29 (this build's lineage) swept ~216M slot-checks over 36 evictions and
+   caught nothing, at 12-30 ms of stopped CPU an eviction, most of the exits phase. Off unless
+   HV_EVICT_SWEEP asks for it; a poison run (HV_JIT_POISON) keeps it. */
+static int sweep_wanted(void) {
+    const char *v = getenv("HV_EVICT_SWEEP");
+    return (v && *v && atoi(v)) || poison_on();
 }
 
 static int milestones_lazy(void) {
@@ -206,13 +220,14 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     uint32_t seg = hv_jit_evict_next(&m->jit);
     m->evict_seg = seg;
     m->stats.evictions++;
+    m->evict_sweep = (uint8_t)sweep_wanted();
     reset_retrans();
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
             hv_ijc_reset(m->cpus[i], 0);
             hv_ijc_reset(m->cpus[i], 1);
-            hv_ret_clear(m->cpus[i]);
-            memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
+            hv_ret_evict_clear(m->cpus[i]); /* a new salt re-keys the 8 MB of return tables in O(1) */
+            m->percpu[i].jc_epoch++;        /* and the 2 MB of front-cache entries die by their epoch */
         }
     /* Phase 0: drop only the blocks in the evicted segment and unlink them from the hash table. */
     uint32_t dropped = 0;
@@ -541,7 +556,7 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
        as well as its tag, so a slot the scan or the tag missed is still taken out. It is sliced
        like the drain before it: the sweep reads up to every slot the cache ever handed out, and
        keeping a whole segment hand-back in one stop is what made an eviction a 100 ms stop. */
-    {
+    if (m->evict_sweep) {
         const uint8_t mine = (uint8_t)(seg + 1u);
         uint32_t *words[256];
         size_t nwords = 0;
@@ -615,6 +630,8 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
         if (m->evict_late_seen)
             fprintf(stderr, "hengevm: eviction: %u slots still named segment %u after its tags were scanned (%u by value only): unchained\n",
                     m->evict_late_seen, seg, m->evict_late_untagged);
+    } else {
+        m->stats.evict_sweep_skipped++; /* the net was not asked for; the stats line says how often */
     }
     /* Done: the entries added to the segment since this eviction began (none while the ring keeps the writer out;
        the tests place code here to check it is kept) move to the front and are the next eviction's. */
@@ -629,17 +646,18 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
     /* The return tables, the branch caches and the front caches again, before the segment is handed
        to the writer: a call in a block the guest ran in the segment during the eviction (the code is
        still there, and the ring keeps the writer out) pushed its return entry after the first visit
-       cleared the tables, and its address is the host code after the call, in this segment. Filled
+       re-keyed the tables, and its address is the host code after the call, in this segment. Filled
        again, that address is another block's middle: a return that still finds its tag would jump
        there. Nothing names the segment by now: every chain into it is undone and its slots freed,
-       and every CPU is parked. The branch and front caches are emptied here too, for any entry a
-       CPU filled while the eviction ran. */
+       and every CPU is parked. The return tables get a new salt and the front cache a new epoch
+       (the cheap way, as at the first visit); the branch caches are emptied here too, for any entry
+       a CPU filled while the eviction ran. */
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
             hv_ijc_reset(m->cpus[i], 0);
             hv_ijc_reset(m->cpus[i], 1);
-            hv_ret_clear(m->cpus[i]);
-            memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
+            hv_ret_evict_clear(m->cpus[i]);
+            m->percpu[i].jc_epoch++;
         }
     m->evict_state = 0;
     __atomic_store_n(&m->evict_resume_at, 0, __ATOMIC_RELAXED);
@@ -906,6 +924,7 @@ static uint64_t front_key(HvCpu *cpu, uint64_t va) {
 static void front_put(HvCpu *cpu, __typeof__(cpu->pc_state->jc[0]) *jc, uint32_t j, uint64_t va, HvBlock *b) {
     jc[j].b = b;
     jc[j].key = front_key(cpu, va);
+    jc[j].epoch = cpu->pc_state->jc_epoch;
     __atomic_store_n(&jc[j].va, va, __ATOMIC_RELAXED); /* last: a reader takes the VA for the rest being its own */
 }
 
@@ -919,6 +938,7 @@ static HvBlock *front_hit(HvCpu *cpu, uint64_t va, uint32_t flags, uint64_t *pa)
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     if (__atomic_load_n(&jc[j].va, __ATOMIC_RELAXED) != va) return NULL; /* another VA took the slot */
+    if (jc[j].epoch != cpu->pc_state->jc_epoch) return NULL; /* an eviction emptied the cache since it was filled */
     HvBlock *b = jc[j].b;
     uint64_t key = jc[j].key;
     if (key == HV_TLB_INVALID) return NULL;
@@ -984,7 +1004,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     int once = cpu->nogroup_once == va + 1; /* a group's permanent miss named this PC: translate it plain once */
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
-    HvBlock *c = !once && jc[j].va == va ? jc[j].b : NULL;
+    HvBlock *c = !once && jc[j].va == va && jc[j].epoch == cpu->pc_state->jc_epoch ? jc[j].b : NULL;
     if (c && c->pa == pa && c->flags == flags && c->ram->page_gen[hv_block_pg(c)] == c->gen) return c;
     uint32_t h = hash_of(va, pa, flags);
     HvRam *ram = hv_ram_lookup(m, pa);
@@ -1140,6 +1160,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
     b = hv_alloc_block_in_seg(m, seg);
     *b = nb;
+    m->block_cold[b - m->blocks] = hv_translate_placed_cold(); /* the placed-code image reads it (core/jit_image.c) */
     m->stats.translations++;
     if (m->stats_interval) m->stats.translated_words += m->jit.used - used0;
     m->nblocks++;
@@ -1745,6 +1766,9 @@ static void print_stats(HvCpu *cpu) {
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
             (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[3] / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (unsigned long long)s->evict_slices, (double)s->evict_visit_max / 24e3, (unsigned long long)s->evict_hurried, (unsigned long long)m->jit.evict_moved, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, (unsigned long long)s->evict_own, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
+        if (s->evict_sweep_skipped != ((HvStats *)last)->evict_sweep_skipped)
+            fprintf(stderr, "  evictions: the last-visit slot sweep was skipped %llu times (HV_EVICT_SWEEP runs it)\n",
+                    (unsigned long long)(s->evict_sweep_skipped - ((HvStats *)last)->evict_sweep_skipped));
         if (hv_knob[HV_K_SMCFINE])
             fprintf(stderr, "  writes to code pages/s: %.0f kept the page's blocks (HV_SMC_FINE), %.0f dropped them (%.0f for too many kept, %.0f by atomics)\n",
                     RATE(smc_kept), RATE(flush_smc), RATE(smc_quiet), RATE(smc_atomic));
@@ -2284,6 +2308,11 @@ static void stop_the_world(HvCpu *cpu) {
         hv_tr_lock(m, kind == HV_FLUSH_EVICT ? HV_TR_EVICT_BLOCKS : HV_TR_FLUSH);
         if (kind == HV_FLUSH_EVICT) hv_evict_blocks(m);
         else hv_flush_blocks(m);
+        /* The placed-code image (HV_JIT_IMAGE, core/jit_image.c): asked when this boot's text
+           anchor was found. Here every CPU is parked and, after a full flush, the region is
+           reset -- the one moment the previous boot's placed code can go back in at the offsets
+           it was written at. */
+        if (kind != HV_FLUSH_EVICT) hv_jit_image_due_stw(m);
         hv_tr_unlock(m);
         if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);
         pthread_mutex_lock(&m->stw_mu);

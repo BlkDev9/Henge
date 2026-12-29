@@ -7,7 +7,7 @@ CFLAGS = -std=c11 -Wall -Wextra -O3 -g -mcpu=apple-a14 -Icore -Ihost -Idevices
 B = build
 
 CORE = $(B)/classify.o $(B)/amx.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
-       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/anchor.o $(B)/proc_scan.o $(B)/scroll_trace.o $(B)/trans_cache.o
+       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/anchor.o $(B)/proc_scan.o $(B)/scroll_trace.o $(B)/trans_cache.o $(B)/jit_image.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_surface.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/serial.o $(B)/platform.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/aes_fast.o $(B)/pl061.o $(B)/metallib.o \
@@ -20,7 +20,8 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
           $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_workload $(B)/test_boot27 $(B)/test_dt_fixup $(B)/test_shutdown \
           $(B)/test_pvg_surface $(B)/test_pvg_mapper $(B)/test_usb_touchscreen \
           $(B)/test_net_wait $(B)/test_share $(B)/test_serial $(B)/test_platform \
-          $(B)/test_trans_cache $(B)/test_legacy_vmm $(B)/test_aux_nvram $(B)/test_vtdec $(B)/test_proc_scan $(B)/test_aot
+          $(B)/test_trans_cache $(B)/test_legacy_vmm $(B)/test_aux_nvram $(B)/test_vtdec $(B)/test_proc_scan $(B)/test_aot \
+          $(B)/test_jit_image $(B)/test_code_hash
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -128,6 +129,20 @@ $(B)/test_aot: tests/test_aot.c tests/bench_programs.S tests/harness.S tests/har
 # Translated-code density on real arm64 binaries (nothing runs): build/density <mach-o>...
 $(B)/density: tests/density.c $(ENGINE)
 	$(CC) $(CFLAGS) tests/density.c $(ENGINE) -o $@
+
+# The placed-code image (HV_JIT_IMAGE): capture a machine's placed blocks, flush, restore, and
+# check what comes back runs the same words with this boot's slots and chains.
+$(B)/test_jit_image: tests/test_jit_image.c tests/jit_programs.S tests/harness.S tests/harness.h $(ENGINE)
+	$(CC) $(CFLAGS) -Itests tests/test_jit_image.c tests/jit_programs.S tests/harness.S $(ENGINE) -o $@
+
+# The code-check hash (HV_CODE_CHECK): the note/check pair and the page hash's own shape.
+$(B)/test_code_hash: tests/test_code_hash.c $(ENGINE)
+	$(CC) $(CFLAGS) tests/test_code_hash.c $(ENGINE) -o $@
+
+# The code-page hash's candidates on the same bytes (nothing asserted): the serial chain it was,
+# the four-accumulator FNV form, and the CRC32 unit one and four chains a time.
+$(B)/bench_code_hash: tests/bench_code_hash.c | $(B)
+	$(CC) $(CFLAGS) tests/bench_code_hash.c -o $@
 
 $(B)/test_shutdown: tests/test_shutdown.c $(ENGINE)
 	$(CC) $(CFLAGS) $^ -o $@
