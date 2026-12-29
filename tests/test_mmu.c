@@ -512,7 +512,17 @@ int main(void) {
             printf("  FAIL resolved low-VA EL1 target was not filled into the EL1 half\n");
             failures++;
         }
+        /* An eviction unlinks the block from the hash and bumps the front-cache epoch (the chunk
+           memory is handed out again). The slot just filled must then resolve nothing, not the
+           dropped block's code. */
         m.hash[h] = saved;
+        m.percpu[0].jc_epoch++;
+        void *gone = hv_ijc_resolve(&cpu, rva, HV_BLOCK_EL1, 0);
+        checks++;
+        if (gone) {
+            printf("  FAIL a front-cache slot from before an eviction resolved a dropped block\n");
+            failures++;
+        }
     }
 
     /* A code change drops the cached branch targets into its page (HV_IJC_PAGES): noted under one VA page when they

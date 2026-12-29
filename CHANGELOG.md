@@ -6,6 +6,35 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The branch-cache resolver checks the front cache's eviction epoch
+- The 2026-12-29 field log (build 0.3.5 (101) c6140e02cb7c, iPad16,3, iPadOS 27.3, 3072 MB guest RAM,
+  768 MB JIT region as a 32-segment ring with a 512 MB pin tier, 4 CPUs) crashed `signal 11 in translated code`
+  53.7 s into the session, just after the login screen came up: pc rx+0xf087a00 -- segment 30's window,
+  slot 0 of the ring, its 4th fill under way with 0x25a00000 used -- far 0x1033fa830, x7 0x1033fa830,
+  x15 = pc, x28 the HvCpu (cpu 3), lr 0x102c3ac5c, `helper ret` = pc, `miss site 0 last stub 0`, guest pc
+  0x102c446c0 (EL0), `full flushes 1, evictions 5`. The faulting word is `ldp x7, x15, [x7]`, the
+  read-TLB-entry load of an inline memory translation whose three preceding words build
+  `x28 + ((x0 >> 14) & 0xffff) * 32 + 0x801000`; with x0 0x763b048180 and x28 = &cpus[3] they cannot make
+  x7 0x1033fa830, so the pc was entered at the `ldp` itself. x15 = pc with `helper ret` = pc and C-helper
+  scratch in x6/x7 is the return path of `fast_resume`: it handed back that address as the code of the
+  block for guest pc 0x102c446c0.   rx+0xf087a00 is no block start (the nearest block the dump names begins 110504 bytes before it), and
+  the return-table entry for that pc has another process's cid (0x5e0,
+  current 0x6b8), so the address did not come from the return table.
+- How it happens: `ijc_resolve` (`core/mmu.c`) looks in the CPU's direct-mapped front cache
+  `pc_state->jc` before the block hash, as `lookup()` does, but tested only va, pa, flags and gen -- not
+  the slot's `epoch` -- and did not stamp `epoch` when it filled the slot. An eviction unlinks the
+  segment's blocks from the hash, returns their chunks to the free list and bumps `jc_epoch` for every
+  CPU, so the slots are dropped without a sweep; the HvBlock structs keep their contents until a chunk
+  is handed out again. After the eviction's drain bumped the epoch again and handed the segment to the
+  writer, a CPU resolving the guest's return found its `jc` slot from before the eviction still matching
+  va/pa/flags/gen: the stale block's `code` is now inside the refilled segment (another block's middle),
+  and `hv_ijc_fill_checked` takes it (the guest mapping and page generation are unchanged), so the fill
+  caches that address in the indirect-branch cache under the current salt and `fast_resume` jumps there.
+- `core/mmu.c`: check `jc[j].epoch == jc_epoch` in `ijc_resolve`, as `lookup()` and `front_hit()` do, and
+  stamp the epoch when filling the slot from the hash. `tests/test_mmu.c`: resolving a block, then
+  dropping it from the hash and bumping the epoch (as an eviction does), a second resolve must return
+  nothing rather than the dropped block's code.
+
 ### Ported the applicable ideas from upstream PRs #266, #267 and #268: branch-cache and call/return code layout, AES cryptor caching, targeted GIC updates, batched virtio-blk notify, and ISA feature advertisements
 - `core/translate.c`: way 0 of the indirect-branch cache loads its tag and target with one `LDP`; a
   way-0 miss recomputes the set pointer from the tag in the cold code before the shared thunk

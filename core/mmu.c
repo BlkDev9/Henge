@@ -2234,9 +2234,12 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags, int raw) {
     if (!ram) return 0;
     uint64_t pa = ram->pa + (uint64_t)(host - ram->host);
     uint32_t gen = __atomic_load_n(&ram->page_gen[(pa - ram->pa) >> HV_TLB_PAGE_BITS], __ATOMIC_ACQUIRE);
-    /* This CPU's small cache in front of the block hash first (as the dispatcher's lookup). */
+    /* This CPU's small cache in front of the block hash first (as the dispatcher's lookup). Its
+       epoch is checked like there: an eviction unlinks the evicted segment's blocks from the hash
+       and bumps jc_epoch, so a slot from before it can name a block whose code now belongs to
+       another block (or lies in the middle of one) in the refilled segment. */
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
-    HvBlock *b = pcs->jc[j].va == va ? pcs->jc[j].b : NULL;
+    HvBlock *b = pcs->jc[j].va == va && pcs->jc[j].epoch == pcs->jc_epoch ? pcs->jc[j].b : NULL;
     if (!(b && b->pa == pa && b->flags == flags && b->gen == gen)) {
         b = hv_block_find(m, hv_block_hash(va, pa, flags), va, pa, flags, gen);
         if (!b) FAIL(3);
@@ -2246,6 +2249,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags, int raw) {
            dispatcher's, in dispatch.c; this is the same compare on the entry just walked). */
         pcs->jc[j].b = b;
         pcs->jc[j].key = e->exec_tag == hv_exec_key(va & ~(uint64_t)PAGE_MASK, e->addend) ? e->exec_tag : HV_TLB_INVALID;
+        pcs->jc[j].epoch = pcs->jc_epoch;
         __atomic_store_n(&pcs->jc[j].va, va, __ATOMIC_RELAXED); /* last, as front_put writes it */
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
