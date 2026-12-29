@@ -3594,6 +3594,10 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             if (code && e->place_pinned && hv_jit_seg_of(m, code) != HV_JIT_PIN_SEG) code = NULL;
         }
         if (!code) continue;
+        /* The target's segment is being taken back: its blocks are out of the hash and its code is
+           on its way to the ring's refill, so the exit keeps its stub. The commit re-checks this
+           under the translation lock and undoes a patch that was made before the eviction began. */
+        if (hv_evict_chain_refused(m, hv_jit_seg_of(m, code))) continue;
         m->slots[slot] = hv_slot_enc(m, code);
         uint32_t at = e->site[k].at;
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
@@ -4062,6 +4066,37 @@ void hv_translate_discard_slots(HvMachine *m) {
     e->nsite = 0;
 }
 
+/* The commit-side half of the placement guard (hv_evict_chain_refused, core/machine.h): the early
+   chain patched the exit's B to a block in the segment being taken back before the eviction began,
+   and the publish's wait on the translation lock (evict_begin holds it while it drops the segment's
+   blocks and flips its state) delivered the commit after the scan. Undo the patch: the site's B back
+   to its stub, the hot part's conditional back to the site, the slot unnamed -- the exit goes through
+   its stub, as an unchained exit already does. Nothing is tagged and nothing joins the segment's
+   incoming list, so no later eviction looks for a branch that no longer exists. Called under the
+   translation lock. Returns 1 when it undid something. */
+int hv_slot_chain_undo_evict(HvMachine *m, uint32_t target_seg, uint32_t idx) {
+    if (!hv_evict_chain_refused(m, target_seg)) return 0;
+    uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
+    uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
+    if (site && stub) {
+        uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+        if (*site != insn && hv_site_is_branch(site)) {
+            hv_jit_write(&m->jit, site, &insn, 4);
+            hv_jit_finish_branch(&m->jit, site);
+        }
+        if (cond) {
+            uint32_t back = *cond;
+            if (hv_branch_retarget(&back, site - cond) && back != *cond) {
+                hv_jit_write(&m->jit, cond, &back, 4);
+                hv_jit_finish(&m->jit, cond, 1);
+            }
+        }
+    }
+    m->slots[idx] = 0;
+    m->slot_xa[idx] = 0;
+    return 1;
+}
+
 /* ram: HV_REVIVE, the block's page; its exits chained as placed are all within that page, so they go on its list. */
 int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg) {
     Emit *e = &E;
@@ -4081,6 +4116,11 @@ int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg) {
         m->seg_slots[seg][m->seg_slots_len[seg]++] = idx;
         if (m->slots[idx]) {
             uint32_t target_seg = hv_jit_seg_of(m, hv_slot_dec(m, m->slots[idx]));
+            /* The early chain's patch can predate the eviction of the segment it points into: the
+               publish waits on the translation lock (evict_begin holds it while it drops the
+               segment's blocks and flips its state), and a commit that arrives after it sees the
+               eviction in flight. The patch is undone instead of tagged in. */
+            if (hv_slot_chain_undo_evict(m, target_seg, idx)) continue;
             hv_slot_target_insert(m, target_seg, e->place_seg, idx, e->site[k].patched);
             /* Listed only when this slot's own B really was rewritten to a block by this placement: hv_invalidate_code
                takes a listed slot back to its stub, which is where an unpatched exit already goes, so writing that

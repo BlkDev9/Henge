@@ -779,6 +779,58 @@ static int test_evict_late_sweep_slices(void) {
     return bad;
 }
 
+/* The placement-side guard for the commit that arrives after the scan: an exit's early chain patched
+   its B to a block in the segment being taken back before the eviction began (the async worker is
+   not one of the stopped CPUs, so its publish can wait on the translation lock evict_begin holds and
+   land after the scan), and the commit undoes the patch instead of tagging it into the segment.
+   Without it, the site's B would point into the code the ring fills again until the segment's next
+   eviction -- the 2026-12-29 field log's crash: a branch into the middle of a call's return-entry
+   store, faulting at far 0x1008 with the address arithmetic skipped. */
+static int test_evict_late_commit(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    m.evict_slice_us = 0; /* one visit */
+    hv_jit_ring(&m.jit, 4);
+    size_t seg = m.jit.seg_words;
+    int bad = !seg || m.jit.nseg != 4;
+    if (!bad) {
+        uint32_t *target = m.jit.base + 4;
+        uint32_t *site = m.jit.base + seg + 16, *stub = m.jit.base + seg + 64;
+        uint32_t *cond = m.jit.base + seg + 24;
+        uint32_t branch = 0x14000000u | (uint32_t)((target - site) & 0x3ffffff);
+        hv_jit_write(&m.jit, site, &branch, 4);
+        uint32_t cword = 0x5400000cu | (uint32_t)(((site - cond) & 0x7ffff) << 5); /* b.gt to the site */
+        hv_jit_write(&m.jit, cond, &cword, 4);
+        m.slots[0] = hv_slot_enc(&m, target);
+        m.slot_site[0] = hv_slot_enc(&m, site);
+        m.slot_stub[0] = hv_slot_enc(&m, stub);
+        m.slot_cond[0] = hv_slot_enc(&m, cond);
+        m.nslots = 1;
+        /* No eviction: the guard is a no-op and the patch stands. */
+        bad |= hv_slot_chain_undo_evict(&m, hv_jit_seg_of(&m, target), 0) != 0;
+        bad |= m.slots[0] == 0;
+        bad |= m.jit.base[site - m.jit.base] != branch;
+        /* The eviction of segment 0 begins and its scan runs with nothing tagged; the commit
+           arrives after (the publish waited on the lock evict_begin held). */
+        m.evict_background = 1;
+        hv_evict_blocks(&m); /* starts the eviction */
+        hv_evict_run(&m);    /* the scan reads the tags: none */
+        bad |= m.evict_state != 2;
+        /* The late publish: the commit sees the eviction and undoes the patch. */
+        bad |= hv_slot_chain_undo_evict(&m, hv_jit_seg_of(&m, target), 0) != 1;
+        uint32_t back = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
+        bad |= m.jit.base[site - m.jit.base] != back;  /* the site's B is back to its stub */
+        bad |= m.jit.base[cond - m.jit.base] != cword; /* the conditional is back to the site */
+        bad |= m.slots[0] != 0 || m.slot_xa[0] != 0;
+        hv_evict_blocks(&m); /* the eviction finishes; the segment is handed back */
+        bad |= m.evict_state != 0;
+        bad |= m.jit.base[site - m.jit.base] != back; /* nothing led into the segment on the way out */
+    }
+    hv_machine_free(&m);
+    printf("a commit into the segment being taken back is undone at the lock: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* A call in a block the guest still runs in the segment being evicted pushes its return entry after the
    eviction's first visit cleared the tables. Its address is the host code after the call, in that segment,
    which the writer fills again next: a return that still finds its tag would jump into another block's middle.
@@ -1176,6 +1228,7 @@ int main(void) {
     int failed = test_eviction_branch_range() + test_incoming_slots() + test_evict_slices() + test_evict_slack() +
                  test_evict_incoming_list() +
                  test_evict_uses() + test_evict_skips_spares() + test_evict_late_chain() + test_evict_untagged() +
+                 test_evict_late_commit() +
                  test_evict_late_sweep_slices() + test_evict_sweep_gate() + test_evict_return() + test_replayed_chain() +
                  test_plain_pool() + test_cross_slide_replay() + test_cross_slide_returns();
     size_t count = sizeof programs / sizeof programs[0];

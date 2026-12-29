@@ -6,6 +6,58 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A chain committed into the segment being taken back after its scan is undone at the translation lock
+- The 2026-12-29 field log (build 0.3.5 (101) 4da021a568d8, macOS Sequoia on Mac14,2, 1 GB JIT region
+  with a 512 MB pin tier, 4 CPUs) crashed `signal 11 in translated code`: pc rx+0x1f200474 -- segment
+  62's window, 2 MB into it, the ring's 4th fill of that segment under way at 5.2 MB -- far 0x1008,
+  x7 0x1000, x28 the HvCpu (cpu 1), after login while System Settings ran; `full flushes 1,
+  evictions 4`, the fourth (segment 34) complete. The faulting word is `str x30, [x7, #8]`: the
+  call-site's return-table entry store, whose three preceding words build the entry address (a pool
+  literal's bits 2..16 as the entry index, `x28 + idx*128`, `+0x1000` = `HV_CPU_RET_TAB`) and write
+  the host return address. x7 0x1000 is `0 + 0x1000`: `x28` plus any index cannot make it, so the
+  three words did not run -- the pc entered at (or one word before) the store. Two branches lead
+  there (`B.cond` at rx+1f11f0a8, `B` at rx+1f1e8890, that one sitting between two stubs' words):
+  a direct branch whose target used to be a block's first word and is now another block's middle.
+- How a branch like that survives: the engine's net for "an exit chained into a segment whose scan
+  has passed" is the drain's late sweep (`HV_EVICT_SWEEP`), off unless a log proves it, and the
+  field log shows it off. The scan -- flat or, since the incoming-list change, the list walk --
+  reads the tags once, in the first visit, with every CPU parked. But `HV_ASYNC`'s worker is not
+  one of the parked CPUs: its page pass (HV_UNIT/HV_AOT, on in the app's Engine settings) places
+  blocks and commits their exits, and a publish that waits on the translation lock while
+  `evict_begin` runs lands after the scan -- tagged into the segment, unseen by this eviction,
+  unchained only by the segment's *next* eviction, one whole lap (8 MB of refill) later. In that
+  lap the site's B points at whatever code the refill put at the old block's address, which is the
+  branch into the middle the log shows. A CPU's publish had the same hole in the old shape only if
+  the stop caught it mid-placement; the worker has it every time.
+- The fix, three parts (`core/dispatch.c`, `core/translate.c`, `core/machine.h`): `evict_begin`
+  holds the translation lock (`HV_TR_EVICT_BLOCKS`) from phase 0 to the state flip, so the worker's
+  publish either completes before the scan reads the tags or sees the eviction in flight -- the
+  lock also keeps its hash insert out of phase 0's unlinking, which ran unguarded against the
+  worker before. `stop_the_world`'s evict kind no longer holds the lock around the call (it was
+  the same guarantee, and holding it twice is a self-deadlock -- the first test run hung there);
+  the fallback full flush inside `hv_evict_blocks` takes the lock itself now. The placement's
+  early chain (`hv_translate_place`) refuses a target in the segment being taken back
+  (`hv_evict_chain_refused`): the exit keeps its stub, where an unchained exit already goes. The
+  commit (`hv_translate_commit_slots`) re-checks under the lock (`hv_slot_chain_undo_evict`) and
+  undoes a patch that was made before the eviction began -- the site's B back to its stub, the hot
+  part's conditional back to the site, the slot unnamed -- instead of tagging it in.
+- Also fixed while there: `evict_own` was counted twice since the stat moved to the drain (the
+  scans kept counting under `HV_EVICT_OWN`); the scans' counts are gone.
+- `test_evict_late_commit` (`tests/test_jit.c`): the eviction starts and its scan runs with nothing
+  tagged, the commit then arrives, the guard undoes the patch (the site's B and the conditional
+  back, the slot unnamed), and the eviction hands the segment over with nothing leading into it;
+  with no eviction the guard is a no-op and the patch stands. `build/test_jit` (13 programs x 2
+  seeds, the 64 KB ring round included), `build/test_aot` (the worker's stages), `build/test_mmu`,
+  `build/test_exc`, `build/test_boot27`, `build/test_trans_cache`, `build/test_jit_image` and
+  `build/test_code_hash` all pass.
+- Not done, said plainly: the log came through the conversation as a transcription, and two
+  details stay unverified against the file -- which of the two leading branches was the live stale
+  one, and what the two data words at rx+1f1e8894 (`0063226e`, `0063226f`) are (stub words? pool
+  halves?) -- the field log's file should be checked against the dump lines. And the fix's reach:
+  a placement's commit follows its early chain within microseconds, so it cannot span an
+  eviction's visits; the window the log's crash needs is the one the lock closes. The real check
+  is the next field log: no crash, and the `chain_stale_site` line silent.
+
 ### The eviction's scan reads the segment's own incoming list: 5.6 ms of every eviction's stop down to the list walk
 - The item the Sequoia-log change left as the next lever. The 2026-12-29 log (macOS 15, 1 GB JIT)
   says what the flat scan's 5.6 ms per eviction (202 ms over the boot's 36) is made of, and it is

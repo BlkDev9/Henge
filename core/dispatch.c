@@ -255,6 +255,12 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     }
     m->nblocks -= (int)dropped;
     m->stats.evict_blocks += dropped;
+    /* The translation lock from here to the state flip: the async worker (HV_ASYNC) is not one of
+       the parked CPUs, and its publish must either be complete before the scan reads the tags or
+       see the eviction in flight (hv_evict_chain_refused, the commit undoes the patch). The lock
+       also keeps its hash insert out of phase 0's unlinking. The scan below runs without it, as
+       before, and the unchain takes it back in batches. */
+    hv_tr_lock(m, HV_TR_EVICT_BLOCKS);
     uint64_t t1 = mach_absolute_time();
     m->stats.evict_phase[0] += t1 - t0;
     drain_slot_trash(m);
@@ -310,6 +316,7 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
         __atomic_store_n(&m->evict_hurry, room == 0, __ATOMIC_RELAXED);
     }
     m->evict_state = 1;
+    hv_tr_unlock(m);
 }
 
 static void evict_bucket(HvMachine *m);
@@ -327,7 +334,8 @@ static void evict_scan_flat(HvMachine *m, uint64_t deadline, uint32_t gap) {
             uint32_t seg = site ? hv_jit_seg_of(m, site) : 0u;
             /* Its site is in the segment going away: evict_drain frees that one in memory order, nothing here. */
             if (hv_knob[HV_K_EVICTOWN] && seg == m->evict_seg) {
-                m->stats.evict_own++;
+                /* counted by the drain (dispatch.c evict_drain), which sees every own slot's tag
+                   at reclaim time; counting here as well doubled the stat */
             } else {
                 evict_cross = evict_grow(evict_cross, &evict_cross_cap, (size_t)m->evict_n + 1, sizeof *evict_cross);
                 evict_cross_seg = evict_grow(evict_cross_seg, &evict_cross_seg_cap, (size_t)m->evict_n + 1, 1);
@@ -387,7 +395,7 @@ static void evict_scan(HvMachine *m, uint64_t deadline, uint32_t gap) {
                (the slot was freed and re-taken by an exit of this segment) or the insert raced
                nothing -- either way it is not the unchain's. */
             if (hv_knob[HV_K_EVICTOWN] && seg == m->evict_seg) {
-                m->stats.evict_own++;
+                /* counted by the drain, as the flat walk's branch above */
             } else {
                 evict_cross = evict_grow(evict_cross, &evict_cross_cap, (size_t)m->evict_n + 1, sizeof *evict_cross);
                 evict_cross_seg = evict_grow(evict_cross_seg, &evict_cross_seg_cap, (size_t)m->evict_n + 1, 1);
@@ -754,7 +762,9 @@ void hv_evict_blocks(HvMachine *m) {
     if (!r->seg_words || r->too_big) {
         m->stats.flush_full++;
         m->evict_state = 0;
+        hv_tr_lock(m, HV_TR_EVICT_BLOCKS); /* the flush's callers' guarantee, taken here now that evict_begin holds its own */
         hv_flush_blocks(m);
+        hv_tr_unlock(m);
         return;
     }
     uint64_t t0 = mach_absolute_time();
@@ -2396,15 +2406,21 @@ static void stop_the_world(HvCpu *cpu) {
             if (spins > 100) sched_yield();
         }
         if (m->gen_checks) for (int i = 0; i < m->ncpus; i++) if (m->cpus[i] && m->cpus[i] != cpu && m->cpus[i]->pc_state->active) fprintf(stderr, "hengevm: flush while cpu %d is active\n", i);
-        hv_tr_lock(m, kind == HV_FLUSH_EVICT ? HV_TR_EVICT_BLOCKS : HV_TR_FLUSH);
-        if (kind == HV_FLUSH_EVICT) hv_evict_blocks(m);
-        else hv_flush_blocks(m);
-        /* The placed-code image (HV_JIT_IMAGE, core/jit_image.c): asked when this boot's text
-           anchor was found. Here every CPU is parked and, after a full flush, the region is
-           reset -- the one moment the previous boot's placed code can go back in at the offsets
-           it was written at. */
-        if (kind != HV_FLUSH_EVICT) hv_jit_image_due_stw(m);
-        hv_tr_unlock(m);
+        /* The eviction takes the translation lock itself (evict_begin, from phase 0 to its state
+           flip) against the async worker's publish; every CPU is parked here, so nothing else
+           waits on it. A full flush keeps the lock around the whole flush. */
+        if (kind == HV_FLUSH_EVICT) {
+            hv_evict_blocks(m);
+        } else {
+            hv_tr_lock(m, HV_TR_FLUSH);
+            hv_flush_blocks(m);
+            /* The placed-code image (HV_JIT_IMAGE, core/jit_image.c): asked when this boot's text
+               anchor was found. Here every CPU is parked and, after a full flush, the region is
+               reset -- the one moment the previous boot's placed code can go back in at the offsets
+               it was written at. */
+            hv_jit_image_due_stw(m);
+            hv_tr_unlock(m);
+        }
         if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);
         pthread_mutex_lock(&m->stw_mu);
         __atomic_store_n(&m->stw_active, 0, __ATOMIC_SEQ_CST);

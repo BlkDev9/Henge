@@ -835,6 +835,19 @@ static inline void hv_slot_target_set(HvMachine *m, uint32_t idx, uint64_t va) {
 
 void hv_slot_inc_push(HvMachine *m, uint32_t seg, uint32_t idx);
 
+/* Whether a chain into segment seg must not be made now: an eviction of it is under way -- its
+   blocks are out of the hash, and the scan that would find this exit is about to run or has run
+   (evict_begin holds the translation lock from phase 0 to the state flip, so a commit that waits
+   on that lock sees the eviction here). Left chained, the exit's site B points at code the ring
+   refills when the eviction is done, where the old address is another block's middle -- the
+   2026-12-29 field log's crash. The placement's early chain checks this before it patches, and
+   the commit undoes a patch that was made before the eviction began
+   (hv_slot_chain_undo_evict, core/translate.c). */
+static inline int hv_evict_chain_refused(const HvMachine *m, uint32_t seg) {
+    return m->evict_state && seg == m->evict_seg;
+}
+int hv_slot_chain_undo_evict(HvMachine *m, uint32_t target_seg, uint32_t idx);
+
 static inline void hv_slot_target_insert(HvMachine *m, uint32_t seg, uint32_t site_seg, uint32_t idx, int patched) {
     __atomic_store_n(&m->slot_tseg[idx], (uint8_t)((seg + 1u) | (patched ? HV_SLOT_PATCHED : 0)), __ATOMIC_RELEASE);
     /* The segment's incoming list: a slot whose site is elsewhere must be found again when this
