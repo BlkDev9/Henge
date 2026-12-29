@@ -1944,6 +1944,51 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     return failed ? 1 : 0;
 }
 
+/* A simple GPR load from a device whose read is marked SIMD-safe (HvMmio.fast_read), completed from
+   the TLB-miss slow path without saving the guest's SIMD state or taking the full helper: the
+   commonest hot device poll (a status register read in a loop) used to save and restore all 32 Q
+   registers, x2-x29 and the links just to fetch one word from a struct. Called by hv_memslow_thunk
+   after hv_tlb_refill could not fill the TLB (this is a device page): 0 when the load is done and
+   its value is in cpu->x[rt] (the thunk's restore reloads it), 1 to let the helper emulate it.
+   Only unsigned-offset and unscaled-offset single GPR loads of 1/2/4/8 bytes, into a register the
+   thunk reloads (x0-x18, x28, x30 or XZR), are taken; stores and everything else go to the helper. */
+int hv_mem_fast_device(HvCpu *cpu, uint64_t va, uint32_t rflags, uint32_t insn, uint64_t pc) {
+    if (rflags & 1) return 1; /* a store: can raise an interrupt or start DMA */
+    if (insn & (1u << 26)) return 1; /* SIMD&FP register */
+    if ((insn & 0x3f000000u) != 0x39000000u && (insn & 0x3f200c00u) != 0x38000000u) return 1; /* not single unsigned/unscaled offset */
+    uint32_t size = insn >> 30, opc = (insn >> 22) & 3;
+    int rt = insn & 31;
+    if (opc == 0) return 1; /* store */
+    if ((opc == 2 && size == 3) || (opc == 3 && size >= 2)) return 1; /* PRFM/unallocated: decode's own refusals */
+    /* x19-x27 and x29 stay in host registers across the call; the thunk does not reload them. */
+    if ((rt >= 19 && rt <= 27) || rt == 29) return 1;
+    uint32_t bytes = 1u << size;
+    uint32_t table = (rflags >> 1) & 3u;
+    if (((rflags >> 3) & 7u) != size || table > 2) return 1;
+    int el = table ? 1 : 0;
+    uint64_t pa;
+    if (hv_mmu_access(cpu, va, HV_ACC_READ, el, &pa)) return 1; /* fault: the helper raises it */
+    HvMachine *m = cpu->m;
+    HvMmio *d = hv_mmio_lookup(m, pa);
+    if (!d || !d->fast_read) return 1;
+    uint64_t raw = 0;
+    if (!d->fast_read(d->opaque, pa - d->pa, bytes, &raw)) return 1;
+    uint64_t v;
+    int bits = 8 << size;
+    if (opc == 1) v = bits == 64 ? raw : raw & ((1ull << bits) - 1);
+    else {
+        int64_t sv = (int64_t)(raw << (64 - bits)) >> (64 - bits);
+        v = opc == 2 ? (uint64_t)sv : (uint32_t)(int32_t)sv; /* LDRSW: 64-bit; LDRSB/LDRSH Wt: 32-bit, zero-extended */
+    }
+    if (rt != 31) cpu->x[rt] = v;
+    m->access_pc = pc;
+    if (m->stats_interval) {
+        hv_cpu_stats(cpu)->slow_why[0]++;  /* MMIO, as the helper path counts it */
+        hv_cpu_stats(cpu)->slow_kind[0]++; /* HV_MEM_SINGLE */
+    }
+    return 0;
+}
+
 /* A grouped access's whole-range TLB miss: fill the page for va and say whether the group's
    exact check now passes. params: bits 0..11 length-1, bits 12..13 TLB table, bit 14 store.
    Called from hv_helper_entry, so no SIMD/libc. A range crossing a page, a fault, or a mapping

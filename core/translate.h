@@ -29,6 +29,7 @@ enum {
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
     HV_OP_COMPAT,      /* the verified account-compatibility instruction (machine.compat_apply) */
     HV_OP_GROUP,       /* a grouped access's whole-range TLB miss: fill, or leave plain once */
+    HV_OP_BARRIER,     /* DSB with deferred remote TLBI acknowledgements to wait for (hv_tlbi_sync_pending) */
 };
 
 #define HV_MAX_BLOCK_INSNS 128

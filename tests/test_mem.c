@@ -127,7 +127,22 @@ static void dev_write(void *opaque, uint64_t off, uint64_t val, unsigned size) {
     dev_log[dev_n++] = (DevAccess){off, val, size, 1};
 }
 
-static int test_mmio(HvMachine *m) {
+/* The same device, answering reads through the SIMD-safe fast_read the TLB-miss slow path uses
+   (hv_mem_fast_device): the values and the log are the same; only which reads bypass the helper
+   differs. */
+static int fast_read_n;
+static int test_fast_read(void *opaque, uint64_t off, unsigned size, uint64_t *out) {
+    (void)opaque;
+    if (size > 8) return 0;
+    fast_read_n++;
+    uint64_t v = off * 0x0101010101010101ull + size;
+    if (size < 8) v &= (1ull << (size * 8)) - 1;
+    dev_log[dev_n++] = (DevAccess){off, v, size, 0};
+    *out = v;
+    return 1;
+}
+
+static int test_mmio(HvMachine *m, const char *label) {
     static const TestProgram p = TEST_PROGRAM(mmio);
     static HvCpu init, jit;
     const uint64_t base = 0x20000000;
@@ -156,7 +171,7 @@ static int test_mmio(HvMachine *m) {
         for (int i = 0; i < dev_n; i++)
             printf("  mmio: %s off %llu size %u val %llx\n", dev_log[i].write ? "write" : "read",
                    (unsigned long long)dev_log[i].off, dev_log[i].size, (unsigned long long)dev_log[i].val);
-    printf("%-11s %-18s: %s\n", "mmio", "fast path", bad ? "FAIL" : "ok");
+    printf("%-11s %-18s: %s\n", "mmio", label, bad ? "FAIL" : "ok");
     return bad;
 }
 
@@ -217,7 +232,17 @@ int main(void) {
     }
     hv_machine_add_mmio(&m, 0x20000000, 0x1000, NULL, dev_read, dev_write, "test device");
     m.slow_mem = 0;
-    failed += test_mmio(&m);
+    failed += test_mmio(&m, "fast path");
+    /* With a fast_read on the device, single GPR loads are completed by hv_mem_fast_device without
+       the helper; the program's values, and its writes (which still take the helper), stay the same. */
+    m.mmio[m.nmmio - 1].fast_read = test_fast_read;
+    fast_read_n = 0;
+    failed += test_mmio(&m, "fast_read path");
+    if (!fast_read_n) {
+        printf("  FAIL mmio fast_read: the slow path never used the device's fast_read\n");
+        failed++;
+    }
+    m.mmio[m.nmmio - 1].fast_read = NULL;
 
     /* The shared TLB-miss slow path's descriptor must survive a plan: record the blocks, flush the code
        cache, and run the program again with an empty TLB so the replayed descriptor's placement-patched

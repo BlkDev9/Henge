@@ -2698,7 +2698,24 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             else put_branch_exit(e, pc + 4, 0);
             return 1;
         }
-        put(e, insn); /* DSB, DMB, SB */
+        if (op2 == 4) {
+            /* DSB: completes once any broadcast TLBI this CPU posted has been acknowledged on the
+               other CPUs (HV_TLBI_DEFER). Nothing pending is the common case: one load and one test
+               inline, then the guest's own DSB. Pending takes the out-of-line helper HV_OP_BARRIER,
+               which waits and issues the barrier. */
+            put(e, LDR_X(15, 28, HV_CPU_TLBI_PEND));
+            uint32_t br = e->n;
+            put(e, 0x35000000u | 15u); /* cbnz w15, slow */
+            put(e, insn);              /* fast: the DSB itself */
+            uint32_t over = e->n;
+            put(e, B_OP);
+            uint32_t slow = e->n;
+            patch_branch(&e->w[br], (int64_t)slow - br);
+            put_helper(e, pc, insn, HV_OP_BARRIER);
+            patch_branch(&e->w[over], (int64_t)e->n - over);
+            return 0;
+        }
+        put(e, insn); /* DMB, SB */
         return 0;
     }
     case HV_INSN_WAIT:
@@ -3646,11 +3663,59 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
    executes (the mark's second sighting). Runs once per page: the caller passes it only when it
    had just marked the page as carrying code. Nothing is placed, so no JIT region, no exits and
    no chains: the slots the emitter took for the plans' exits go straight back. */
-void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags,
-                                uint64_t gen, void *host, uint64_t skip_va) {
-    HvMachine *m = cpu->m;
+/* Publish a block whose words hv_translate_place already put in the JIT region, as a plain block
+   of this CPU's: a pre-placed block's exits chain normally (no page-unit links are part of it).
+   This is the dispatcher's publish tail (core/dispatch.c) with the room and duplicate checks
+   hv_translate_unit_try runs its own pass under. Returns 1 when the block is in the hash, 0 when
+   it is not (another CPU's, a flush under way, no room for its record). */
+static int preplace_publish(HvMachine *m, HvRam *ram, uint64_t pg, HvBlock *nb, uint32_t gen) {
+    uint32_t hh = hv_block_hash(nb->va, nb->pa, nb->flags);
+    uint32_t seg = hv_translate_placed_seg();
+    hv_tr_lock(m, HV_TR_PUBLISH);
+    if (m->flush_pending || __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) {
+        hv_translate_discard_slots(m);
+        hv_tr_unlock(m);
+        return 0;
+    }
+    if (hv_block_find(m, hh, nb->va, nb->pa, nb->flags, gen)) {
+        hv_translate_discard_slots(m);   /* another CPU placed it: its space stays used until its segment is taken back */
+        hv_tr_unlock(m);
+        return 0;
+    }
+    uint32_t tc = m->seg_chunk_tail[seg];
+    if ((tc == ~0u || m->chunk_len[tc] >= m->block_chunk) && m->free_chunk_head == ~0u) {
+        hv_translate_discard_slots(m);   /* no room for the record: the code stays where placement put it, unreferenced */
+        hv_tr_unlock(m);
+        return 0;
+    }
+    if (hv_translate_commit_slots(m, NULL, pg) != 0) {
+        hv_translate_discard_slots(m);
+        hv_tr_unlock(m);
+        return 0;
+    }
+    HvBlock *dst = hv_alloc_block_in_seg(m, seg);
+    if (dst) {
+        *dst = *nb;
+        m->nblocks++;
+        m->stats.translations++;
+        m->stats.aot_placed++;
+        dst->next = m->hash[hh];
+        if (dst->next) dst->next->hash_prev = (uint32_t)(dst - m->blocks) + 1;
+        __atomic_store_n(&m->hash[hh], dst, __ATOMIC_RELEASE);
+    }
+    hv_tr_unlock(m);
+    return dst != NULL;
+}
+
+/* The pass itself, on whichever thread runs it (the translating CPU's, or the async worker's with
+   the CPU's index for the maker id): it touches only the machine, the page's RAM and thread-local
+   emitter state, so a worker thread does it exactly as a CPU thread does. */
+static void precache_page_impl(HvMachine *m, uint32_t cpu_index, uint64_t page_va, uint64_t page_pa, uint32_t flags,
+                               uint64_t gen, const uint32_t *w, uint64_t skip_va) {
     HvTransCache *c = &m->trans_cache;
-    if (!host || !hv_knob[HV_K_PRECACHE] || !c->recording || !c->arena || !c->entries) return;
+    int aot = hv_knob[HV_K_AOT] != 0;
+    if (!w) return;
+    if (!aot && (!hv_knob[HV_K_PRECACHE] || !c->recording || !c->arena || !c->entries)) return;
     HvRam *ram = hv_ram_lookup(m, page_pa);
     if (!ram || page_pa - ram->pa + (1ull << HV_TLB_PAGE_BITS) > ram->size) return;
     uint64_t pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
@@ -3659,7 +3724,6 @@ void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, 
     uint32_t cands[64];
     uint32_t ncands = 0;
     cands[ncands++] = 0;
-    const uint32_t *w = host;
     enum { PAGE_INSNS = 1u << (HV_TLB_PAGE_BITS - 2) };   /* a 16 KB page is 4096 words */
     for (uint32_t i = 0; i < PAGE_INSNS && ncands < 64; i++) {
         uint32_t a = w[i];
@@ -3687,18 +3751,44 @@ void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, 
         if (t < PAGE_INSNS && ncands < 64) cands[ncands++] = t;
     }
     uint64_t anchor = hv_map_anchor_lookup(m, page_va, 1);
-    if (!anchor) return;   /* an unanchored mapping's page: its starts replay within this boot only;
-                              the volume is not worth the arena on a guess the anchor cannot carry */
+    if (!anchor && !aot)
+        return;   /* an unanchored mapping's page: its starts replay within this boot only;
+                     the volume is not worth the arena on a guess the anchor cannot carry */
     for (uint32_t k = 0; k < ncands; k++) {
         uint32_t i = cands[k];
         uint64_t va = page_va + 4ull * i;
         if (va == skip_va) continue;   /* the block that brought us here: its plan was just recorded */
+        if (va == m->stop_pc || va == m->stop_pc2) continue; /* the dispatcher stops there, never a block */
         uint32_t avail = PAGE_INSNS - i;
-        HvBlock nb = { .va = va, .pa = page_pa + 4ull * i, .flags = flags, .gen = gen, .ram = ram,
-                       .maker = (uint8_t)(cpu->index + 1),
+        uint64_t cpa = page_pa + 4ull * i;
+        if (aot) {
+            /* HV_AOT: place this start now, from the cache's plan where there is one, so the block
+               is in the hash before the guest asks for it -- the page-unit pass's job where that
+               pass does not run (a mapping without an anchor, a trace or a verbose run, a region
+               whose unit array was not made). The pass arrives at most once per page generation
+               and flags (dispatch's new_code_page), so it costs what placing these starts later
+               would, paid once and earlier. */
+            if (hv_block_find(m, hv_block_hash(va, cpa, flags), va, cpa, flags, (uint32_t)gen)) continue;
+            HvBlock nb = { .va = va, .pa = cpa, .flags = flags, .gen = gen, .ram = ram,
+                           .maker = (uint8_t)(cpu_index + 1),
+                           .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST) };
+            __atomic_add_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
+            int rp = hv_translate_replay(m, &nb, w + i, avail);
+            if (rp < 0 || (rp > 0 && hv_translate_emit(m, &nb, w + i, avail) != 0)) {
+                __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
+                hv_translate_discard_slots(m);
+                continue;
+            }
+            __atomic_or_fetch(&ram->smc[pg].mask, hv_code_bits(4ull * i, 4ull * (nb.ninsns ? nb.ninsns : 1)), __ATOMIC_SEQ_CST);
+            __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) { hv_translate_discard_slots(m); break; }
+            if (hv_translate_place(m, &nb) != 0) { hv_translate_discard_slots(m); continue; }
+            preplace_publish(m, ram, pg, &nb, gen);
+            continue;
+        }
+        HvBlock nb = { .va = va, .pa = cpa, .flags = flags, .gen = gen, .ram = ram,
+                       .maker = (uint8_t)(cpu_index + 1),
                        .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST) };
-        /* The same guard a translation runs under: a write landing while the plan is being
-           recorded drops the page's blocks and the plan's hash then refuses it. */
         __atomic_add_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
         if (hv_trans_cache_find_key(c, nb.va, nb.pa, nb.flags, anchor, NULL) < 0 &&
             hv_translate_emit(m, &nb, w + i, avail) == 0) {
@@ -3713,6 +3803,12 @@ void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, 
 }
 
 
+/* The page pass for a caller that holds the page's bytes (core/dispatch.c's translating thread). */
+void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags,
+                                uint64_t gen, void *host, uint64_t skip_va) {
+    precache_page_impl(cpu->m, cpu->index, page_va, page_pa, flags, gen, (const uint32_t *)host, skip_va);
+}
+
 /* -- Page units (HV_UNIT). A user page's first translation translates the page's other plausible
    block starts in one go -- the same starts hv_translate_precache_page records plans for: the page's
    own start, every in-page branch target and the word after every call and indirect branch -- and
@@ -3725,9 +3821,20 @@ void hv_translate_precache_page(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, 
    Runs on the translating CPU's thread after the first block was published, under the page's xlat
    count (the caller's), so a write landing during the pass drops the page and the pass's blocks are
    stale; nothing of it is published then. Returns 0 when the pass ran, -1 when skipped. */
+static int hv_translate_unit_try_impl(HvMachine *m, uint32_t cpu_index, uint64_t page_va, uint64_t page_pa,
+                                      uint32_t flags, uint64_t gen, uint64_t first_va);
+
 int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32_t flags, uint64_t gen, HvBlock *first) {
-    HvMachine *m = cpu->m;
-    if (!cpu || !m || !hv_knob[HV_K_UNIT] || !m->main_ram) return -1;
+    if (!cpu || !cpu->m) return -1;
+    return hv_translate_unit_try_impl(cpu->m, cpu->index, page_va, page_pa, flags, gen, first ? first->va : ~0ull);
+}
+
+/* The pass itself: only the machine, the page and thread-local emitter/unit state are touched, so the
+   async worker runs it exactly as a translating CPU thread does (first_va is the block that brought
+   the page here, ~0 when none). */
+static int hv_translate_unit_try_impl(HvMachine *m, uint32_t cpu_index, uint64_t page_va, uint64_t page_pa,
+                                      uint32_t flags, uint64_t gen, uint64_t first_va) {
+    if (!m || !hv_knob[HV_K_UNIT] || !m->main_ram) return -1;
     if (m->trace || m->log >= 2) return -1;
     uint8_t map[(1u << (HV_TLB_PAGE_BITS - 2)) / 8];
     memset(map, 0, sizeof map);
@@ -3735,8 +3842,8 @@ int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32
     uint32_t cands[64];
     uint32_t ncands = 0;
     cands[ncands++] = 0;
-    if (first) {
-        uint32_t fi = (uint32_t)((first->va - page_va) >> 2);
+    if (first_va != ~0ull) {
+        uint32_t fi = (uint32_t)((first_va - page_va) >> 2);
         if (fi < PAGE_INSNS && ncands < 64) cands[ncands++] = fi; /* the block that brought us here: a unit start too */
     }
     HvRam *ram = hv_ram_lookup(m, page_pa);
@@ -3744,8 +3851,11 @@ int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32
     uint64_t pg = (page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
     uint64_t stamp = ((uint64_t)(gen & 0xffffffffu) << 32) | ((uint64_t)(flags & 0x3fu) << 24) |
                      ((uint64_t)__atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST) & 0xffffffu) | 1ull;
-    if (__atomic_load_n(&ram->unit[pg], __ATOMIC_ACQUIRE) == stamp) return -1;
-    __atomic_store_n(&ram->unit[pg], stamp, __ATOMIC_RELEASE);
+    uint64_t seen = __atomic_load_n(&ram->unit[pg], __ATOMIC_ACQUIRE);
+    if (seen == stamp) return -1;
+    /* One pass per page generation and flags, even when the translating CPU and the worker race for
+       it: only the thread that moves the stamp from what it read runs the pass. */
+    if (!__atomic_compare_exchange_n(&ram->unit[pg], &seen, stamp, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -1;
     const uint32_t *w = (const uint32_t *)(ram->host + (page_pa - ram->pa));
     if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) return -1;
     for (uint32_t i = 0; i < PAGE_INSNS && ncands < 64; i++) {
@@ -3777,7 +3887,7 @@ int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32
     enum { UNIT_MAX_BLOCKS = 64 };
     HvBlock nb[UNIT_MAX_BLOCKS];
     uint32_t nplaced = 0, npub = 0;
-    uint32_t maker = (uint32_t)((uint8_t)(cpu->index + 1) | HV_MAKER_UNIT);
+    uint32_t maker = (uint32_t)((uint8_t)(cpu_index + 1) | HV_MAKER_UNIT);
     n_unit_links = 0;
     hv_translate_unit_context(map);
     for (uint32_t k = 0; k < ncands; k++) {
@@ -3885,6 +3995,28 @@ int hv_translate_unit_try(HvCpu *cpu, uint64_t page_va, uint64_t page_pa, uint32
     }
     hv_translate_unit_links_clear();
     return 0;
+}
+
+/* The async worker's job (HV_ASYNC, core/machine.c): same pass the translating CPU would have run in
+   core/dispatch.c's tail -- the page unit when it applies, else the pre-decode pass -- on the page
+   as it is now. The page may have been written or unmapped while the job waited: its page generation
+   is checked and each pass re-checks it as it goes; a dropped job costs only a stale plan at worst.
+   hv_self is NULL on this thread, so cross_addend() answers 0 for a cross-page exit: the block is
+   emitted with the unknown-addend check (the same path a replay of it takes), which is correct and
+   only gives up the baked in-page exit check on those starts. */
+void hv_translate_page_async(HvMachine *m, const HvPageJob *job) {
+    if (!m || !job) return;
+    if (job->flags & HV_BLOCK_EL1) return; /* user pages only: an EL1 maker id would reach compat_match from a non-CPU thread */
+    HvRam *ram = hv_ram_lookup(m, job->page_pa);
+    if (!ram || job->page_pa - ram->pa + (1ull << HV_TLB_PAGE_BITS) > ram->size) return;
+    uint64_t pg = (job->page_pa - ram->pa) >> HV_TLB_PAGE_BITS;
+    if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE) != job->gen) return;
+    const uint32_t *w = (const uint32_t *)(ram->host + (job->page_pa - ram->pa));
+    int unit_ran = 0;
+    if (hv_knob[HV_K_UNIT] && ram->unit && !m->trace && m->log < 2)
+        unit_ran = hv_translate_unit_try_impl(m, job->cpu_index, job->page_va, job->page_pa, job->flags, job->gen, job->skip_va) == 0;
+    if (!unit_ran && m->trans_cache.recording)
+        precache_page_impl(m, job->cpu_index, job->page_va, job->page_pa, job->flags, job->gen, w, job->skip_va);
 }
 
 uint32_t hv_translate_placed_seg(void) { return E.place_seg; }

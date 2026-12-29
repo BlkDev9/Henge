@@ -56,6 +56,11 @@ typedef struct HvMmio {
     void (*write)(void *opaque, uint64_t off, uint64_t val, unsigned size);
     const char *name;
     int self_locked;     /* the device takes its own lock (the GIC): no device lock around it */
+    /* A read the engine may complete from the memory slow path WITHOUT saving the guest's SIMD
+       state (hv_mem_fast_device, core/mmu.c): the device must guarantee the call touches no FP/SIMD
+       register (compiled -mgeneral-regs-only) and calls nothing that might. NULL: every read goes
+       by the helper. Returns 1 and the value when handled, 0 to fall back to the ordinary read. */
+    int (*fast_read)(void *opaque, uint64_t off, unsigned size, uint64_t *out);
 } HvMmio;
 
 /* The busiest MMIO addresses this interval, hashed by physical address: which device, and which of its registers,
@@ -170,6 +175,8 @@ typedef struct HvStats {
     uint64_t wfe_idle;        /* WFEs with nothing monitored that waited in place for an interrupt or event */
     uint64_t isr_waits;       /* ISR_EL1 reads that found nothing pending and waited as such a WFE would */
     uint64_t qos_moves;       /* this CPU's thread changing its class (HvQos) */
+    uint64_t tlbi_deferred;   /* TLBIs whose remote acknowledgement this CPU deferred to its next DSB */
+    uint64_t aot_queued, aot_dropped; /* pages handed to the async pre-placement worker, and pages it did not take */
     uint64_t kind_insns[16], kind_words[16]; /* --stats: inline words by instruction kind (HvInsnKind), as translated */
     uint64_t posted_kind[4];
     uint64_t race_kind[3];    /* remote drops that raced: walk under way, cache fill under way, either during the drop */
@@ -199,12 +206,13 @@ typedef struct HvStats {
     uint64_t unit_blocks;     /* blocks placed by those passes */
     uint64_t unit_links;      /* unit links patched to their target block in the same pass */
     uint64_t unit_links_skipped; /* unit links left on their fallback: the target block is in another JIT segment */
+    uint64_t aot_placed;      /* blocks placed ahead of execution by HV_AOT's pass (hv_translate_precache_page) */
     uint64_t cache_spill;     /* of them, from the spill file: what making room dropped and kept */
     uint64_t replay_key_hits, replay_key_bad; /* direct (va,pa,flags) lookups answered / found but unusable: hash, plan parse or placement failed */
     uint64_t replay_content_hits, replay_content_miss; /* same-bytes (content) lookups that placed the block / found nothing */
     uint64_t replay_anchor0;  /* plans placed that were recorded before their boot's text anchor was known: indexed by raw VA, so slid kernels can only answer them through content */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
-    uint64_t helper[14];      /* by HV_OP_* */
+    uint64_t helper[16];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wc_hits, wc_misses; /* walk-cache answers: a hit skips read_desc entirely (mmu.c hv_mmu_walk); a miss walked the tables (faults are not cached, so a miss that faults counts here too) */
     uint64_t dtlb_hits, dtlb_fills; /* device-translation cache: non-RAM mappings (MMIO) answered without a page-table walk */
@@ -467,6 +475,17 @@ typedef struct HvNoAnchor {
     uint64_t base, span;               /* a run walked without finding an end or the shared cache's magic */
 } HvNoAnchor;
 
+/* One page handed to the async pre-placement worker (HV_ASYNC): the page's first block was just
+   placed on cpu_index's thread, and the page's other starts are for hv_translate_page_async. */
+#define HV_ASYNC_Q 512
+typedef struct HvPageJob {
+    uint64_t page_va, page_pa;
+    uint64_t gen;                      /* ram->page_gen of its page when it was first translated */
+    uint64_t skip_va;                  /* the block that brought the page here: its plan is already kept */
+    uint32_t flags;                    /* the block's flags */
+    uint32_t cpu_index;                /* the CPU whose thread triggered it (the block's maker id) */
+} HvPageJob;
+
 typedef struct HvMachine {
     int locks_initialized;
     HvRam ram[HV_MAX_RAM];
@@ -649,6 +668,18 @@ typedef struct HvMachine {
        still starting up: its window server never drew. */
     uint64_t cntvoff;
     HvQos qos;           /* efficiency cores: see HvQos */
+    /* Async page pre-placement (HV_ASYNC, core/translate.c's hv_translate_page_async): a page's
+       other block starts are queued when the page is first translated and placed by a worker
+       thread instead of on the translating CPU's thread, so a translation stall stays off the
+       path the guest waits on. A bounded FIFO: the enqueue fails (and the caller does the pass
+       inline) when the worker is behind; a job the worker no longer needs is dropped. */
+    pthread_mutex_t async_mu;
+    pthread_cond_t async_cv;
+    pthread_t async_thread;
+    int async_started, async_stop;
+    uint32_t async_head, async_tail, async_n; /* ring of HV_ASYNC_Q jobs, and jobs being processed */
+    uint32_t async_busy;                      /* a worker has a job in hand (drain waits for it) */
+    struct HvPageJob async_q[HV_ASYNC_Q];
 } HvMachine;
 
 /* Where a CPU's own thread counts for --stats: its HvPerCpu copy (CPUs made without one, in some tests: the machine's). */
@@ -821,7 +852,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_VTDEC, HV_K_ANCHORS, HV_K_PRECACHE, HV_K_SMCISLAND, HV_K_UNIT, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_SMCFINE, HV_K_REVIVE, HV_K_EVICTOWN, HV_K_VTDEC, HV_K_ANCHORS, HV_K_PRECACHE, HV_K_SMCISLAND, HV_K_UNIT, HV_K_AOT, HV_K_ASYNC, HV_K_TLBIDEFER, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_knob_set(HvMachine *m, const char *name, int value);
 /* Debugging (HV_WATCH): which pages keep losing their translations. */
@@ -869,6 +900,20 @@ uint64_t hv_cpu_post_ijc_page(HvCpu *target, uint64_t v);
 void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v);
 /* Wait until target has done everything up to seq (or is parked, and will before it runs). */
 void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq);
+/* Defer a posted TLBI's wait to this CPU's next guest DSB (HV_TLBI_DEFER): records it and bumps
+   cpu->tlbi_pend, which the translated DSB tests inline. With the knob off, waits now. If the list
+   is full it is drained first, so the oldest waits finish slightly earlier, never later. */
+void hv_tlbi_defer_sync(HvCpu *self, HvCpu *target, uint64_t seq);
+/* Wait for every deferred TLBI acknowledgement, then clear the list. On cpu's own thread. */
+void hv_tlbi_sync_pending(HvCpu *cpu);
+/* Async page pre-placement (HV_ASYNC): queue a page for the worker, or say no (1) when the queue is
+   full or no worker runs, in which case the caller does the pass inline. hv_page_async_drain waits
+   for every queued job to finish (tests, and a machine about to be freed does it by stopping it). */
+int hv_page_async_enqueue(HvMachine *m, const HvPageJob *job);
+void hv_page_async_drain(HvMachine *m);
+/* The worker's body for one job (core/translate.c): the page-unit or pre-decode pass on the page as
+   it is now, or nothing when the page was written since or the machine no longer wants it. */
+void hv_translate_page_async(HvMachine *m, const HvPageJob *job);
 /* The owner: do what other CPUs asked. */
 void hv_cpu_process_requests(HvCpu *cpu);
 void hv_cpu_ack_wake(HvCpu *cpu);

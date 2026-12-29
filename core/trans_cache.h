@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 27u
+#define HV_TRANS_CACHE_VERSION 28u
 /* A site whose slot field is this is not a chainable exit: it is a page unit's direct branch (HV_UNIT),
    linking one block of a page unit to another by a plain B; placement's unit linker patches its word,
    and its cold fallback (which the emitted words carry) exits to the target if the link is never made.
@@ -127,7 +127,7 @@
    hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses
    the file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-27"
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-28"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in

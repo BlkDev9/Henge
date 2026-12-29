@@ -30,11 +30,12 @@ extern void hv_ijc_raw_thunk(void);
 extern void hv_xjump_thunk(void);
 
 static int init_rest(HvMachine *m);
+static void page_async_start(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
 /* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
 static int sync_boost_on;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT", "HV_AOT", "HV_ASYNC", "HV_TLBI_DEFER"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -49,6 +50,20 @@ static void knobs_init(void) {
        emitted words are the same as a plain translation's. Off unless asked in the core build; the
        app's Engine settings turn it on by default. */
     if (!getenv("HV_UNIT")) hv_knob[HV_K_UNIT] = 0;
+    /* HV_AOT: a page's other block starts are placed from the translation cache when the page is
+       first translated, not only recorded as plans (hv_translate_precache_page). Runtime policy:
+       the emitted words are the same. Off unless asked in the core build; the app's Engine settings
+       turn it on. It needs a recording translation cache: the pass runs from the cache's plans. */
+    if (!getenv("HV_AOT")) hv_knob[HV_K_AOT] = 0;
+    /* HV_ASYNC: the page pass runs on a worker thread instead of the translating CPU's own thread
+       (hv_page_async_enqueue, core/machine.c; hv_translate_page_async, core/translate.c). A runtime
+       choice only (the emitted words are the same); off unless asked in the core build, on in the
+       app's Engine settings. */
+    if (!getenv("HV_ASYNC")) hv_knob[HV_K_ASYNC] = 0;
+    /* HV_TLBI_DEFER: a broadcast TLBI's acknowledgement wait moves from the TLBI instruction to the
+       next guest DSB (hv_tlbi_defer_sync; the translated DSB reads HvCpu.tlbi_pend inline and takes
+       HV_OP_BARRIER only when something is pending). On unless asked off. */
+    if (!getenv("HV_TLBI_DEFER")) hv_knob[HV_K_TLBIDEFER] = 1;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
     /* HV_SWITCH_FLUSH=2 (the checked skip): a local TLBI VMALLE1 within 20 us of a TTBR0 change is left out, one
        skip in 128 verified first with hv_tlb_check_all and the flush done if anything it kept no longer matches.
@@ -579,6 +594,7 @@ static int init_rest(HvMachine *m) {
         pthread_mutex_init(&m->percpu[i].req_mu, NULL);
     }
     m->locks_initialized = 1;
+    if (hv_knob[HV_K_ASYNC]) page_async_start(m);
     /* HV_JIT_CAP (testing): MB of the region to use from the start, not only after the first full flush, so a
        device reaches its full flushes in minutes (henge-env.txt on iOS). */
     if (getenv("HV_JIT_CAP")) hv_knob[HV_K_JITCAP] = atoi(getenv("HV_JIT_CAP"));
@@ -1068,6 +1084,118 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     }
 }
 
+/* ---- Deferred TLBI acknowledgement (HV_TLBI_DEFER) ---------------------------------------------
+
+   A broadcast TLBI whose remote drop cannot be made from the issuing CPU posts the work to the other
+   CPUs and, by the architecture, only has to be visible after the DSB that follows it: TLBI itself
+   only starts the invalidation. Waiting for the acknowledgements at the TLBI instruction made every
+   posted TLBI a cross-CPU round trip on the guest's critical path; with this deferred, the post
+   stands (the other CPUs are kicked as before) and its (target, sequence) waits here until the
+   guest's next DSB. Translated DSB code reads HvCpu.tlbi_pend inline and takes HV_OP_BARRIER, which
+   calls hv_tlbi_sync_pending, only when something is waiting. A run of TLBIs between two DSBs thus
+   syncs once, and the wait overlaps the instructions between. hv_tlbi_sync_pending is idempotent
+   and is also called before a WFI sleep and when the list fills, so a guest that never follows a
+   TLBI with a DSB (which is not a correct Arm sequence, but costs nothing to tolerate) still waits
+   at the next one. */
+void hv_tlbi_sync_pending(HvCpu *cpu) {
+    if (!cpu || !cpu->npend_sync) return;
+    while (cpu->npend_sync) {
+        uint32_t n = cpu->npend_sync;
+        cpu->npend_sync = 0;
+        cpu->tlbi_pend = 0;
+        for (uint32_t i = 0; i < n; i++) hv_cpu_sync(cpu, cpu->pend_sync[i].target, cpu->pend_sync[i].seq);
+    }
+}
+
+void hv_tlbi_defer_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
+    if (!self || !self->m) { hv_cpu_sync(self, target, seq); return; }
+    if (!hv_knob[HV_K_TLBIDEFER]) { hv_cpu_sync(self, target, seq); return; }
+    if (self->npend_sync >= HV_PEND_SYNC) hv_tlbi_sync_pending(self); /* drain the oldest batch first */
+    self->pend_sync[self->npend_sync].target = target;
+    self->pend_sync[self->npend_sync].seq = seq;
+    self->npend_sync++;
+    self->tlbi_pend = self->npend_sync;
+    if (self->m->stats_interval) hv_cpu_stats(self)->tlbi_deferred++;
+}
+
+/* ---- Async page pre-placement (HV_ASYNC) -------------------------------------------------------
+
+   The worker is one thread per machine at utility class (an efficiency core where the device has
+   them, and never ahead of the guest's own CPU threads). It takes jobs from the bounded FIFO
+   callers fill in hv_page_async_enqueue; hv_translate_page_async does the work. Drain: tests, and
+   callers that want to know a machine's pages are handled before reading the stats. */
+
+static void *page_async_loop(void *arg) {
+    HvMachine *m = arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    for (;;) {
+        HvPageJob job;
+        pthread_mutex_lock(&m->async_mu);
+        while (!m->async_n && !m->async_stop) pthread_cond_wait(&m->async_cv, &m->async_mu);
+        if (m->async_stop) { pthread_mutex_unlock(&m->async_mu); break; }
+        job = m->async_q[m->async_head];
+        m->async_head = (m->async_head + 1) % HV_ASYNC_Q;
+        m->async_n--;
+        m->async_busy = 1;
+        pthread_mutex_unlock(&m->async_mu);
+        hv_translate_page_async(m, &job);
+        pthread_mutex_lock(&m->async_mu);
+        m->async_busy = 0;
+        if (!m->async_n) pthread_cond_broadcast(&m->async_cv); /* a drain may be waiting for this one */
+        pthread_mutex_unlock(&m->async_mu);
+    }
+    return NULL;
+}
+
+static void page_async_start(HvMachine *m) {
+    if (m->async_started || !hv_knob[HV_K_ASYNC]) return;
+    pthread_mutex_init(&m->async_mu, NULL);
+    pthread_cond_init(&m->async_cv, NULL);
+    m->async_stop = 0;
+    m->async_head = m->async_tail = m->async_n = m->async_busy = 0;
+    if (pthread_create(&m->async_thread, NULL, page_async_loop, m) == 0) m->async_started = 1;
+    else {
+        pthread_mutex_destroy(&m->async_mu);
+        pthread_cond_destroy(&m->async_cv);
+    }
+}
+
+static void page_async_stop(HvMachine *m) {
+    if (!m->async_started) return;
+    pthread_mutex_lock(&m->async_mu);
+    m->async_stop = 1;
+    pthread_cond_broadcast(&m->async_cv);
+    pthread_mutex_unlock(&m->async_mu);
+    pthread_join(m->async_thread, NULL);
+    pthread_mutex_destroy(&m->async_mu);
+    pthread_cond_destroy(&m->async_cv);
+    m->async_started = 0;
+}
+
+int hv_page_async_enqueue(HvMachine *m, const HvPageJob *job) {
+    if (!m || !m->async_started || !hv_knob[HV_K_ASYNC]) return 1; /* no worker (or switched off): the caller runs the pass inline */
+    pthread_mutex_lock(&m->async_mu);
+    if (m->async_n >= HV_ASYNC_Q) {
+        pthread_mutex_unlock(&m->async_mu);
+        if (m->stats_interval) m->stats.aot_dropped++;
+        return -1; /* worker behind: drop (the block is still translated on demand as before) */
+    }
+    m->async_q[m->async_tail] = *job;
+    m->async_tail = (m->async_tail + 1) % HV_ASYNC_Q;
+    m->async_n++;
+    if (m->stats_interval) m->stats.aot_queued++;
+    pthread_cond_signal(&m->async_cv);
+    pthread_mutex_unlock(&m->async_mu);
+    return 0;
+}
+
+void hv_page_async_drain(HvMachine *m) {
+    if (!m || !m->async_started) return;
+    pthread_mutex_lock(&m->async_mu);
+    while (m->async_n || m->async_busy) pthread_cond_wait(&m->async_cv, &m->async_mu);
+    pthread_mutex_unlock(&m->async_mu);
+}
+
 void hv_big_lock(HvMachine *m) {
     if (!m->big_lock_on) return;
     pthread_mutex_lock(&m->big_mu);
@@ -1250,6 +1378,7 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
 }
 
 void hv_machine_free(HvMachine *m) {
+    page_async_stop(m); /* before anything the worker touches is freed: the JIT region, RAM, the cache */
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
@@ -1359,7 +1488,7 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
                         void (*write)(void *, uint64_t, uint64_t, unsigned), const char *name) {
     if (m->nmmio == HV_MAX_MMIO) return -1;
-    m->mmio[m->nmmio++] = (HvMmio){pa, size, opaque, read, write, name, 0};
+    m->mmio[m->nmmio++] = (HvMmio){pa, size, opaque, read, write, name, 0, NULL};
     return 0;
 }
 

@@ -6,6 +6,75 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Deferred TLBI acknowledgement, async page pass, fast device loads, and the AES scratch buffer
+- `HV_TLBI_DEFER` (Memory and TLB, on): a broadcast TLBI's remote acknowledgement wait moves from the
+  TLBI instruction to the guest DSB after it, where the architecture puts that completion
+  (`hv_tlbi_defer_sync`/`hv_tlbi_sync_pending`, `core/machine.c`; `HvCpu.tlbi_pend` at 0x610;
+  `core/sysreg.c`). The translated DSB tests the count inline and takes the new helper op
+  `HV_OP_BARRIER` only when something is pending. Up to 16 waits batch before the list drains, WFI
+  drains before sleeping, and `HV_TLBI_DEFER=0` restores the old wait. Also, an `ASIDE1` naming a
+  non-running ASID no longer flushes the live user TLB (the running space's entries stay; the named
+  space's stash, walks and branch-cache targets still go).
+- `HV_ASYNC` (Translation, on): the page pass (unit pass, or `HV_AOT`'s cached starts) runs on a
+  utility-class worker thread instead of the translating CPU's thread, queued FIFO up to 512 pages;
+  inline when no worker runs, dropped when the worker is behind (blocks still translate on demand).
+  `hv_translate_precache_page`/`hv_translate_unit_try` are split into machine-level bodies the worker
+  calls; the unit stamp is a compare-exchange so a racing CPU and worker run once.
+  `hv_page_async_drain` is used by tests.
+- Fast device loads (`HvMmio.fast_read`, `hv_mem_fast_device` in `core/mmu.c`, called from the TLB-miss
+  thunk in `host/enter.S` after a refill miss): a simple single GPR load from a device that provides a
+  general-registers-only, call-free callback is completed without the full helper's save/restore of
+  all 32 Q registers. `devices/aes_fast.c` (compiled `-mgeneral-regs-only`) provides it for the AES
+  engine's first-page status registers; FIFO writes and everything else stay on the helper.
+- AES DATA (`devices/aes.c`): one scratch buffer kept on the device replaces the malloc/free per
+  command, and a command whose source and destination buffers do not overlap writes straight into the
+  guest's destination (no intermediate copy).
+- Translation-cache format version 28 (`henge-trans-28`): plans of a DSB carry the `HV_OP_BARRIER`
+  helper record, so a version 27 file is refused whole and made again. Tests: `test_mmu` 500 checks
+  (ASIDE1 scope, deferred TLBI batching/drain and knob-off), `test_jit` barrier program plus pending
+  DSB (`deferred TLBI sync at DSB`), `test_mem` fast_read device path, `test_aot` `HV_ASYNC` stage.
+- `make ios-sim-lib IOS_STUBS=1` passes; all 25 host tests pass. (The committed `Henge.xcodeproj` is
+  behind `project.yml`; the app build needs `xcodegen generate` first, as before.)
+
+### HV_AOT: a page's other block starts are placed from the translation cache before the Mac asks for them, and build/test_aot measures the pipeline stage by stage
+- The pipeline's stages had no single measurement: a cold block is decoded, emitted and placed
+  (`hv_translate_emit` + `hv_translate_place`); a warm block's plan fills the emitter's buffers
+  (`hv_translate_replay`) and placement still runs; a pre-placed block costs the dispatcher's
+  lookup alone. What a warm boot pays per block and what placement (rather than decoding) is left
+  in it decides whether the next stage after plans — persisting placed code — is worth building,
+  and the field log's `translated 105K/s` with `blocks 0.22M/s` had nothing to be read against.
+  `tests/test_aot.c` runs one block of code through the whole pipeline and prints each stage:
+  stage 0 (cold decode+emit+place), stage 1 (plan replay+place, this boot, after `hv_flush_blocks`,
+  which keeps the plans), stage 1' (the same from the file a previous boot wrote: what a warm boot
+  pays), stage 2 (pre-placed: the hot run), and the AOT pass. It takes real binaries on the command
+  line (as `build/density` does) and drives stage 0 and 1' by hand through the dispatcher's own
+  emit+place and replay+place calls. The build Mac's numbers (macOS 15.6.1 host, this build):
+  dyld's 36,065 `__text` blocks cost 586 ns each cold and 420 ns replayed (1.39x); zsh's 30,684
+  blocks 691 and 553 ns (1.25x); every block replayed, none emitted again. The bench programs
+  (which run) show stage 2 at 0.4-0.8 ms a run against stage 0's translation of 3-9 blocks, and
+  the hot run of the AOT machine at the stage-2 cost. `Makefile` adds the rule and the test to
+  `TESTS`; all 25 tests pass.
+- `HV_AOT` (`core/translate.c`, `core/machine.h`, `core/machine.c`, `ios/Henge/EngineTuning.swift`)
+  is the stage between 1' and 2: when a page's first block is placed, the page's other plausible
+  starts are placed from the cache at once — replayed where a plan answers, emitted and placed
+  where it does not — and published as plain blocks (`preplace_publish`, the dispatcher's publish
+  tail with the room and duplicate checks `hv_translate_unit_try` runs its own pass under),
+  counted in a new `HvStats.aot_placed`. `hv_translate_precache_page` ran this pass only as
+  record-only (`HV_PRECACHE`); with `HV_AOT` it places, and it no longer stops at an unanchored
+  mapping, a trace or a verbose run, or a region without a unit array — the cases
+  `hv_translate_unit_try` does not cover. It is runtime policy (the emitted words are the same, so
+  the emitter fingerprint does not move) and needs a recording translation cache; off unless asked
+  in the core build, on by default in the app's Engine settings, as `HV_UNIT` is. The test checks
+  it end to end: with the knob on, every bench program's run places more blocks than stage 0's
+  executed set (the page's other starts, +25 ahead for each bench page), `aot_placed` is counted,
+  the hot run places nothing, and every stage's results match stage 0's registers.
+- Two measurement traps the test documents for the next one: the stage counters
+  (`cache_replays`, `translated_insns`, `translated_words`) are only kept when `stats_interval`
+  is on, and the recorder hashes the block's bytes through `hv_phys_ptr`, so a corpus whose guest
+  VA does not map onto its host pointer at the same offset (a `__text` not page-aligned) records
+  hashes of the wrong page and every replay is refused as a byte mismatch — 36,026 of 36,066 in
+  the first run of the corpus, before the test's VA was made to match its mapping.
+
 ### Content and spill keys carry a fingerprint of the block's first words, so one-page anchors no longer collapse every code page into one chain
 - The 2026-12-28 log after `418061e` (build `0.3.5 (101) 418061e`, iPad16,3 iPadOS 27.3, macOS 15
   guest Mac14,2, 4 CPUs, 2048 MB RAM, 768 MB JIT, `HV_PIN_MB=512`, `HV_TRANS_CACHE_SPILL_MB=512`,

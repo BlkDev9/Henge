@@ -418,19 +418,20 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_page(cpu, va, all_asids ? -1 : (int)(xt >> 48));
     } else if (by_asid) {
-        /* An ASIDE1 drops one address space's user entries, and the live TLB is not guaranteed to
-           hold only the current space's: a switch stashes the old space's entries and brings them
-           back, and the space an ASID names can still be live here. Deciding that it cannot be --
-           and flushing only when the ASID matches ttbr0_el1's -- left those entries live for a page
-           the guest had unmapped, which the HV_SWITCH_FLUSH=2 check caught as `live entry ... is out
-           of date: no mapping`. Flush as before: the check is the one place that leaves a flush out,
-           and only when it has walked every entry and found nothing stale. */
-        hv_tlb_flush_user(cpu);
-        hv_tlb_stash_drop(cpu, (int)(xt >> 48));
-        hv_wc_drop_asid(cpu, (int)(xt >> 48)); /* the named space's walks too, running or not */
+        /* An ASIDE1 drops one address space's user entries. Only the running space's entries can be
+           in the live TLB (a process switch stashes the old space and restores the new); a named
+           ASID that is not the current one therefore leaves the live entries alone and drops only its
+           stash, its walks and its branch-cache targets. It used to flush every live user entry here,
+           refilling the running process's TLB for a TLBI that never named it. Without ASIDs (TCR.A1)
+           every switch looks the same, so the live half still goes. */
+        int named = (int)(xt >> 48);
+        int cur = hv_tlb_current_asid(cpu);
+        if (cur < 0 || cur == named) hv_tlb_flush_user(cpu);
+        hv_tlb_stash_drop(cpu, named);
+        hv_wc_drop_asid(cpu, named); /* the named space's walks too, running or not */
         cpu->m->stats.reset_why[1]++;
         if (cpu->m->stats_interval) cpu->m->stats.ijc_reset_kind[2]++;
-        hv_ijc_drop_asid(cpu, (uint16_t)(xt >> 48));
+        hv_ijc_drop_asid(cpu, (uint16_t)named);
     } else {
         if (cpu->m->log >= 2)
             fprintf(stderr, "tlbi-all S1_%u_C%u_C%u_%u pc %llx\n", op1, crn, crm, op2, (unsigned long long)pc);
@@ -590,8 +591,12 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 if (m->stats_interval) hv_cpu_stats(cpu)->posted_kind[why]++;
                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
             }
+            /* The wait for these acknowledgements belongs to the DSB after the TLBI, not to the TLBI
+               itself (HV_TLBI_DEFER): defer them so a run of TLBIs syncs once and the round trip
+               overlaps the instructions before the barrier. hv_tlbi_defer_sync waits at once when the
+               knob is off. */
             for (int i = 0; i < m->ncpus; i++)
-                if (seq[i]) hv_cpu_sync(cpu, m->cpus[i], seq[i]);
+                if (seq[i]) hv_tlbi_defer_sync(cpu, m->cpus[i], seq[i]);
         }
         return 0;
     }

@@ -183,10 +183,28 @@ static int cmd_data(HvAes *a) {
                                (unsigned long long)src, (unsigned long long)dst, len);
         return 1;
     }
-    uint8_t *tmp = malloc(len ? len : 1);
     size_t moved = 0;
+    /* CCCrypt needs a buffer distinct from its input. A command whose source and destination do not
+       overlap writes straight into the guest's destination (no copy at all); an in-place or
+       overlapping one goes through a scratch buffer kept on the device instead of a malloc/free
+       per command. */
+    uint8_t *dstp = out;
+    uintptr_t in_a = (uintptr_t)in, out_a = (uintptr_t)out;
+    int overlap = in_a < out_a + len && out_a < in_a + len;
+    if (overlap && len) {
+        if (a->tmp_cap < len) {
+            uint8_t *n = realloc(a->tmp, len);
+            if (!n) {
+                if (a->m->log) fprintf(stderr, "hengevm: aes: no memory for a %u-byte command\n", len);
+                return 1;
+            }
+            a->tmp = n;
+            a->tmp_cap = len;
+        }
+        dstp = a->tmp;
+    }
     CCCryptorStatus st = CCCrypt(a->encrypt ? kCCEncrypt : kCCDecrypt, kCCAlgorithmAES, a->cbc ? 0 : kCCOptionECBMode,
-                                 k->key, k->len, a->cbc ? (const void *)a->iv[iv_ctx] : NULL, in, len, tmp, len,
+                                 k->key, k->len, a->cbc ? (const void *)a->iv[iv_ctx] : NULL, in, len, dstp, len,
                                  &moved);
     if (st == kCCSuccess) {
         /* The CBC chaining register is the last ciphertext block once the job is done, as the engine's
@@ -196,11 +214,11 @@ static int cmd_data(HvAes *a) {
            wrote before the job, and the next chunk of a chained CBC job starts on the wrong chain. */
         if (a->cbc && len >= 16) {
             /* Before the copy: an in-place job (src == dst) has overwritten the ciphertext by then. */
-            memcpy(a->iv[iv_ctx], a->encrypt ? tmp + len - 16 : in + len - 16, 16);
+            memcpy(a->iv[iv_ctx], a->encrypt ? dstp + len - 16 : in + len - 16, 16);
         }
-        memcpy(out, tmp, len), hv_dma_written(a->m, dst, len);
+        if (dstp != out) memcpy(out, dstp, len);
+        hv_dma_written(a->m, dst, len);
     } else if (a->m->log) fprintf(stderr, "hengevm: aes: cipher failed (%d), length %u\n", (int)st, len);
-    free(tmp);
     return 1;
 }
 
@@ -310,6 +328,7 @@ HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int i
     a->status = 0x3f80; /* QEMU's reset values */
     a->q_status = 2;
     hv_machine_add_mmio(m, pa1, 0x4000, a, aes1_read, aes1_write, "aes");
+    m->mmio[m->nmmio - 1].fast_read = hv_aes_fast_read; /* status reads without the helper's SIMD save */
     hv_machine_add_mmio(m, pa2, 0x4000, a, aes2_read, aes2_write, "aes2");
     return a;
 }

@@ -49,7 +49,9 @@ translated block unchanged. Only these are rewritten:
   the CPU itself or from another CPU's thread); the kernel salt is bumped on kernel
   mapping changes, once per range and only for a range holding EL1 code;
 - system register access, exceptions, and barriers that touch guest state, which
-  call helpers;
+  call helpers; a DSB runs inline unless a broadcast TLBI this CPU posted has an
+  acknowledgement still owed (`HvCpu.tlbi_pend`), in which case `HV_OP_BARRIER`
+  waits for it and then issues the barrier;
 - pointer-authentication instructions, which become a strip or a no-op, since the
   host's keys cannot be the guest's;
 - any instruction that uses a register the translator reserves for itself; those
@@ -100,6 +102,71 @@ after the ring took the target's segment back. The unit's blocks carry
 `HV_MAKER_UNIT` and the pass runs once per page generation and flags
 (`HvRam.unit`); links that fall outside B's reach, cross into another segment,
 or go to a block the unit did not place keep the fallback.
+
+Where the unit pass does not run, `HV_AOT` gives the same pre-placement to the
+translation cache's plans (`hv_translate_precache_page`): a page whose first
+block was just placed has its other plausible starts placed from the cache at
+once — replayed where a plan answers, emitted and placed where it does not —
+and published as plain blocks, instead of only being recorded as plans for a
+later boot (`HV_PRECACHE`'s behaviour, which stays what runs without the knob).
+The pass arrives once per page generation and flags, exactly where the unit
+pass would, so it costs what placing those starts later would, paid earlier;
+it covers an unanchored mapping, a trace or a verbose run, and a region without
+a unit array. It needs a recording translation cache (the app always sets one),
+and it is runtime policy: the emitted words are the same, so it neither changes
+the emitter fingerprint nor refuses a saved cache. The stages it sits between
+are measured by `build/test_aot`, which runs one block of code through the whole
+pipeline and prints what each stage costs: the cold decode+emit+place, the plan
+replay+place in this boot and from the file a previous boot wrote, the hot
+pre-placed run, and the AOT pass. On the build Mac it answers (macOS 15.6.1
+build of 2026-12-29, dyld's 36,065 `__text` blocks): the cold block costs about
+586 ns, the replayed one about 420 ns, and the pre-placed one nothing at all —
+so placement and its exits are most of what remains of a warm block's first
+touch, which is what a plan replay already removed the decoding from.
+
+### Deferred TLB acknowledgement, the async page pass, and fast device reads
+
+`HV_TLBI_DEFER` moves the wait for a broadcast TLBI's remote acknowledgements from
+the TLBI instruction to the guest's DSB after it, which is where the Arm
+architecture puts that completion (`hv_tlbi_defer_sync`, `hv_tlbi_sync_pending`,
+`core/machine.c`). The postings and kicks happen at the TLBI as before; the CPU
+records the (target, sequence) pair, bumps its `HvCpu.tlbi_pend` count and goes
+on. Translated DSB code tests that count inline (`ldr` + `cbnz`), runs the guest's
+own DSB when zero, and otherwise takes the helper op `HV_OP_BARRIER`, which waits
+and issues the barrier. A run of TLBIs between two DSBs therefore syncs once, and
+the round trip overlaps the instructions before the barrier. The list holds 16
+waits (a full list is drained before the next pair is added), WFI drains it before
+sleeping, and `HV_TLBI_DEFER=0` waits at the TLBI itself. Separately, an `ASIDE1`
+naming an address space other than the running one no longer flushes the live
+user TLB: only the running space's entries are ever live (the others are in its
+stashes), so such a TLBI drops only the named space's stash, its walks
+(`hv_wc_drop_asid`) and its branch-cache targets, leaving the running process's
+entries intact (`core/sysreg.c`).
+
+`HV_ASYNC` runs the page pass (the unit pass, or `HV_AOT`'s cached starts) on a
+worker thread at utility class instead of on the translating CPU's thread
+(`hv_page_async_enqueue`, `page_async_loop` in `core/machine.c`;
+`hv_translate_page_async` in `core/translate.c`), so an app launch does not pay
+the pass on its own vCPU. The queue is a bounded FIFO (512 pages): with no worker
+the pass runs inline, and when the worker is behind the page is dropped (its
+blocks still translate on demand). The worker checks the page's generation when
+it starts, and the unit pass stamps a page with a compare-exchange so a racing
+CPU and worker run it once.
+
+`HvMmio.fast_read` lets a device answer a simple GPR load without the helper's
+save and restore of all 32 Q registers: `hv_mem_fast_device` (`core/mmu.c`,
+compiled `-mgeneral-regs-only`) runs in the TLB-miss slow path with the guest's
+SIMD live and completes the load when the device has a callback that is itself
+general-registers-only and call-free. The AES engine's first page provides one
+for its status registers (`devices/aes_fast.c`); FIFO writes and every other
+device access still take the helper. The AES DATA command no longer mallocs a
+buffer per command (one scratch buffer kept on the device, and a command whose
+source and destination do not overlap is encrypted/decrypted straight into the
+guest's destination).
+
+The translation-cache format is version 28: a DSB plan now carries the
+`HV_OP_BARRIER` helper record (op 14) where older files held the bare barrier
+word, so a version 27 file is refused whole and made again.
 
 
 The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool

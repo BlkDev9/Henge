@@ -1,6 +1,7 @@
 #ifndef HENGEVM_AES_H
 #define HENGEVM_AES_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "gicv3.h"
@@ -54,9 +55,19 @@ typedef struct HvAes {
     uint8_t ring_cmd;      /* the command event being filled, slot + 1 (0: none) */
     uint8_t panic_dumped;  /* the ring was printed for this machine's panic */
     int irq_line;          /* the line as last given to the GIC, for the ring's 'I' events */
+    /* Scratch for an in-place (or overlapping) DATA command: CCCrypt cannot write in place here, and
+       a command whose output is a different buffer is encrypted/decrypted straight into it. Grown as
+       needed and kept for the next command instead of malloc/free per command. */
+    uint8_t *tmp;
+    size_t tmp_cap;
 } HvAes;
 
 HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int intid);
+
+/* The first page's status registers, read without SIMD or a call (devices/aes_fast.c): the fast
+   path in the TLB-miss slow path (HvMmio.fast_read) uses it for polling loops. 1 and the value when
+   handled, 0 otherwise. */
+int hv_aes_fast_read(void *opaque, uint64_t off, unsigned size, uint64_t *out);
 
 /* Print the engine's state and its last events (hv_aes_dump_panic, devices/aes.c) once per
    machine: the guest's panic calls this (devices/vmapple.c), so the log says what the AES

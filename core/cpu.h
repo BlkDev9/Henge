@@ -198,6 +198,11 @@ typedef struct HvCpu {
        in reach of one ADD #imm, LSL #12; keep what comes after 16 MB away). */
     uint64_t tlb_smc_base;   /* 0x600 */
     uint64_t smc_kept_block; /* 0x608: code-page stores the island kept in the block (hv_stats_total adds it to smc_kept) */
+    /* 0x610: 1 while this CPU has posted TLBIs whose acknowledgement it has deferred to its next DSB
+       (hv_tlbi_defer_sync / hv_tlbi_sync_pending, core/machine.c). Translated DSB code reads it: zero does
+       the plain barrier inline, nonzero takes the helper, which waits for the acknowledgements and drains
+       the list (HV_OP_BARRIER). Never written by any other CPU. */
+    uint64_t tlbi_pend;      /* 0x610 */
     /* 0x1000: the return tables (HV_RET_BITS entries of {tag, host address} for each flags
        value), and 0x801000: the TLB. Both are fixed offsets from x28 that translated code
        reaches with one ADD #imm, LSL #12 (the constants the emitter builds must stay below
@@ -293,6 +298,12 @@ typedef struct HvCpu {
        runs on this CPU's thread or another's. 32 bits; near 0xfffffff0 the CPU clears the user
        half and starts again. */
     uint32_t ret_gen_all;
+    /* TLBIs this CPU posted to other CPUs whose completion it has deferred to the next guest DSB:
+       (target, sequence) pairs, drained by hv_tlbi_sync_pending (core/machine.c). Only this CPU's
+       own thread adds to or drains the list; tlbi_pend above is its count in the inline-read block. */
+#define HV_PEND_SYNC 16
+    struct { struct HvCpu *target; uint64_t seq; } pend_sync[HV_PEND_SYNC];
+    uint32_t npend_sync;
 } HvCpu;
 
 #define HV_CPU_X(n)        ((n) * 8)
@@ -371,6 +382,7 @@ typedef struct HvCpu {
 #define HV_CPU_GIC_FAST_FN  0x5f8
 #define HV_CPU_TLB_SMC_BASE 0x600 /* &pc_state->tlb_smc[0]: the code-page store island's SMC word pairs */
 #define HV_CPU_SMC_KEPT_BLOCK 0x608 /* the island's kept stores (hv_stats_total adds them to smc_kept) */
+#define HV_CPU_TLBI_PEND    0x610 /* nonzero: deferred TLBI acknowledgements to wait for before a DSB completes */
 #define HV_CPU_CNTP_CTL    0x588
 #define HV_CPU_CNTP_CVAL   0x590
 
@@ -465,6 +477,7 @@ _Static_assert(offsetof(HvTlbEntry, addend) == 8 && offsetof(HvTlbEntry, write_t
 _Static_assert(HV_CPU_TLB % 4096 == 0, "TLB base is added to its table offset with one ADD #imm, LSL #12");
 _Static_assert(offsetof(HvCpu, tlb_smc_base) == HV_CPU_TLB_SMC_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, smc_kept_block) == HV_CPU_SMC_KEPT_BLOCK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlbi_pend) == HV_CPU_TLBI_PEND, "HvCpu layout");
 
 /* Why the last block returned to the dispatcher. */
 enum {

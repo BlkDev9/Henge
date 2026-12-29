@@ -1162,6 +1162,17 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         uint64_t page_va = va & ~pgmask;
         uint64_t page_pa = pa & ~pgmask;
         uint32_t page_gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+        if (user_block) {
+            /* HV_ASYNC: hand the page to the worker thread instead of paying its pass on this
+               CPU's thread, where the guest waits for it (a runtime latency, not a boot one). The
+               worker runs the same unit/precache pass; the words it places are the same. If no
+               worker runs the pass is done inline as before; if its queue is full the page is
+               skipped (the blocks still translate on demand). */
+            HvPageJob job = {.page_va = page_va, .page_pa = page_pa, .gen = page_gen, .skip_va = va,
+                             .flags = flags, .cpu_index = cpu->index};
+            int q = hv_page_async_enqueue(m, &job);
+            if (q <= 0) goto page_pass_done;
+        }
         int unit_ran = 0;
         if (hv_knob[HV_K_UNIT] && ram->unit && !m->trace && m->log < 2)
             unit_ran = hv_translate_unit_try(cpu, page_va, page_pa, flags, page_gen, b) == 0;
@@ -1169,6 +1180,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
             hv_translate_precache_page(cpu, page_va, page_pa, flags, page_gen,
                                        (void *)((char *)code - (va & pgmask)), va);
     }
+page_pass_done:;
     if (m->stats_interval) {
         /* The two 2 MB seen bitmaps and the cold-cache bitmap are diagnostics: updated after the lock
            so their misses do not hold publishing for another CPU. The marks are atomic because
@@ -1473,7 +1485,7 @@ uint32_t hv_helper(HvCpu *cpu, uint64_t info_bits, uint32_t insn, uint64_t extra
 }
 
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info) {
-    if (info->op < 14 && cpu->m->stats_interval) hv_cpu_stats(cpu)->helper[info->op]++;
+    if (info->op < 16 && cpu->m->stats_interval) hv_cpu_stats(cpu)->helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS)) count_reg(cpu, info);
     switch (info->op) {
     case HV_OP_MEM:
@@ -1503,6 +1515,12 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info) {
         cpu->nogroup_once = info->pc + 1;
         cpu->exit_reason = HV_EXIT_BRANCH;
         return 1;
+    case HV_OP_BARRIER:
+        /* A DSB that ran while TLBIs posted by this CPU were still being acknowledged elsewhere: the
+           barrier completes once they have (the architecture's ordering for TLBI completion). */
+        hv_tlbi_sync_pending(cpu);
+        __asm__ volatile("dsb sy" ::: "memory");
+        return 0;
     case HV_OP_ERET: {
         hv_eret(cpu);
         void *code = fast_resume(cpu);
@@ -1571,6 +1589,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
     uint64_t deadline = m->tick ? m->tick(m, cpu) : 0;
     HvPerCpu *p = cpu->pc_state;
     if (p->irq_line || p->fiq_line) return 0;
+    if (cpu->tlbi_pend) hv_tlbi_sync_pending(cpu); /* no reason to sleep while TLBI acks are owed */
     if (!m->tick) return -1; /* nothing could ever wake us */
     uint64_t now = mach_absolute_time();
     uint64_t wait_ticks = deadline && deadline > now ? deadline - now : 240000; /* the counter runs at 24 MHz */

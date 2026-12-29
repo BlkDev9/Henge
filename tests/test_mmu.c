@@ -2017,6 +2017,113 @@ int main(void) {
         memset(kc, 0, sizeof kcache_init);
     }
 
+    /* ASIDE1 names one address space: the live user TLB holds only the running space's entries, so
+       an ASIDE1 for another ASID must leave them alone (it still drops that ASID's stash, walks and
+       branch-cache targets); an ASIDE1 for the running space drops them. It used to flush every
+       live user entry for any ASID. */
+    {
+        static HvMachine ma;
+        static HvCpu ca, unused;
+        checks++;
+        if (hv_machine_init(&ma, 1u << 20) != 0) printf("  FAIL ASIDE1 scope: machine\n"), failures++;
+        else {
+            hv_cpu_reset_index(&ca, &ma, 0);
+            hv_cpu_reset_index(&unused, &ma, 1);
+            (void)unused;
+            ca.tcr_el1 = 0; /* ASIDs live in TTBR0 (TCR.A1 clear) */
+            ca.ttbr0_el1 = (0x31ull << 48) | 0x80000000ull;
+            hv_ijc_switch(&ca);
+            const uint64_t va = 0x100004000ull;
+            HvTlbEntry *e = hv_tlb_ent(&ca, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+            e->read_tag = va - HV_TLB_ADJ;
+            e->addend = 0;
+            e->write_tag = HV_TLB_INVALID;
+            e->exec_tag = HV_TLB_INVALID;
+            ca.user_fills[0] = hv_tlb_code((uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+            ca.nuser_fills = 1;
+            HvPerCpu *p = ca.pc_state;
+            p->stash[0].ttbr0 = (0x42ull << 48) | 0x4000ull;
+            p->stash[0].n = 1;
+            p->stash[0].gen = 0;
+            p->stash[0].saved_gen = 0;
+            p->stash[0].used = 1;
+            p->stash[0].ent[0] = (HvTlbEntry){.read_tag = 0x200004000ull - HV_TLB_ADJ, .write_tag = HV_TLB_INVALID,
+                                              .exec_tag = HV_TLB_INVALID};
+            ca.el = 1;
+            ca.x[1] = 0x42ull << 48; /* tlbi aside1is, x1: another address space */
+            hv_sysreg_sys(&ca, 0xd5088141u, 0);
+            checks++;
+            if (e->read_tag == HV_TLB_INVALID)
+                printf("  FAIL ASIDE1: the running space's live entry was dropped by another ASID's TLBI\n"), failures++;
+            checks++;
+            if (p->stash[0].gen == p->stash[0].saved_gen)
+                printf("  FAIL ASIDE1: the named ASID's stashed entries were not dropped\n"), failures++;
+            ca.x[1] = 0x31ull << 48; /* the running space's own ASIDE1 */
+            hv_sysreg_sys(&ca, 0xd5088141u, 0);
+            checks++;
+            if (e->read_tag != HV_TLB_INVALID)
+                printf("  FAIL ASIDE1: the running space's own TLBI kept its live entry\n"), failures++;
+            hv_machine_free(&ma);
+        }
+    }
+
+    /* HV_TLBI_DEFER: a broadcast TLBI's acknowledgement wait is deferred to the guest DSB. Two
+       TLBIs post onto the same list (one wait); hv_tlbi_sync_pending drains it; with the knob off
+       the wait happens at the TLBI itself and leaves nothing pending. */
+    {
+        static HvMachine mb;
+        static HvCpu pa, pb;
+        int saved = hv_knob[HV_K_TLBIDEFER];
+        checks++;
+        if (hv_machine_init(&mb, 1u << 20) != 0) printf("  FAIL TLBI defer: machine\n"), failures++;
+        else {
+            hv_cpu_reset_index(&pa, &mb, 0);
+            hv_cpu_reset_index(&pb, &mb, 1);
+            pa.tcr_el1 = 0;
+            pa.ttbr0_el1 = 0x11ull << 48;
+            hv_ijc_switch(&pa);
+            pb.tcr_el1 = 0;
+            pb.ttbr0_el1 = 0x22ull << 48;
+            hv_ijc_switch(&pb);
+            __atomic_store_n(&pb.pc_state->tlb_live, 0, __ATOMIC_SEQ_CST); /* parked: a sync costs nothing */
+            mb.stats_interval = 1000000;
+            hv_knob[HV_K_TLBIDEFER] = 1;
+            pa.el = 1;
+            pa.x[1] = 0x22ull << 48;
+            hv_sysreg_sys(&pa, 0xd5088141u, 0); /* tlbi aside1is: posted to CPU 1, wait deferred */
+            checks += 3;
+            if (pa.tlbi_pend != pa.npend_sync || pa.npend_sync == 0)
+                printf("  FAIL TLBI defer: the posted wait was not recorded (%llu, %llu)\n",
+                       (unsigned long long)pa.tlbi_pend, (unsigned long long)pa.npend_sync), failures++;
+            if (pb.pc_state->nreq == 0)
+                printf("  FAIL TLBI defer: the broadcast was not posted to the other CPU\n"), failures++;
+            HvStats st;
+            hv_stats_total(&mb, &st);
+            if (st.tlbi_deferred == 0)
+                printf("  FAIL TLBI defer: tlbi_deferred not counted\n"), failures++;
+            uint32_t n1 = pa.npend_sync;
+            hv_sysreg_sys(&pa, 0xd5088141u, 0); /* a second TLBI batches onto the same list */
+            checks++;
+            if (pa.npend_sync != n1 + 1)
+                printf("  FAIL TLBI defer: a second TLBI was not batched (%u -> %u)\n", n1, pa.npend_sync), failures++;
+            hv_tlbi_sync_pending(&pa);
+            checks++;
+            if (pa.tlbi_pend != 0 || pa.npend_sync != 0)
+                printf("  FAIL TLBI defer: hv_tlbi_sync_pending left the list non-empty\n"), failures++;
+            hv_cpu_process_requests(&pb); /* the parked CPU catches up when it runs */
+            pb.pc_state->nreq = 0;
+            pb.pc_state->req_flags = 0;
+            hv_knob[HV_K_TLBIDEFER] = 0;
+            hv_sysreg_sys(&pa, 0xd5088141u, 0);
+            checks++;
+            if (pa.tlbi_pend != 0 || pa.npend_sync != 0)
+                printf("  FAIL TLBI defer: with the knob off something stayed pending\n"), failures++;
+            hv_knob[HV_K_TLBIDEFER] = saved;
+            mb.stats_interval = 0;
+            hv_machine_free(&mb);
+        }
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

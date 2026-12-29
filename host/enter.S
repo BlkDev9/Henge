@@ -342,11 +342,11 @@ _hv_memslow_thunk:
     ldr x1, [x28, #0x128]        // guest address
     mov x0, x28
     bl _hv_tlb_refill
-    mov x7, x0                   // 0: filled; nonzero: let the helper emulate it
+    mov x7, x0                   // 0: filled; nonzero: not a fillable RAM mapping
+    cbnz w7, Lmemslow_fast       // a device page? try the fast GPR load before the full helper
+Lmemslow_restore:
     ldr x15, [x28, #CPU_SP]
     mov sp, x15
-    ldr x15, [x28, #CPU_NZCV]
-    msr nzcv, x15
     ldp x0, x1, [x28]
     ldp x2, x3, [x28, #16]
     ldp x4, x5, [x28, #32]
@@ -356,11 +356,39 @@ _hv_memslow_thunk:
     ldr x14, [x28, #112]
     ldp x16, x17, [x28, #128]
     ldr x30, [x28, #240]
-    cbnz x7, Lmemslow_helper
-    ldr x15, [x28, #CPU_JIT_BASE]
+    ldr x15, [x28, #CPU_NZCV]
+    msr nzcv, x15
+    cbz x7, 8f                   // 0: refilled, retry the access (CBZ does not touch NZCV)
+    tbz x7, #1, Lmemslow_helper  // 1: the helper; 2 (bit 1 set): the fast device load completed
+    // 2: go to the join site (the load's value is already in the HvCpu)
+    ldr x6, [x28, #CPU_JIT_BASE]
+    ldr w7, [x28, #0x120]
+    ubfx w7, w7, #0, #30
+    ldr x15, [x28, #0x118]
+    ubfx x15, x15, #58, #6
+    add x7, x7, x15
+    add x6, x6, x7, lsl #2
+    br x6
+8:  ldr x15, [x28, #CPU_JIT_BASE]
     ldr w6, [x28, #0x120]        // retry offset in words from jit.base
     add x6, x15, w6, uxtw #2
     br x6
+Lmemslow_fast:
+    // The guest's GPRs are still saved in the HvCpu (nothing has restored them yet) and no SIMD
+    // state has been touched: hv_mem_fast_device is general-registers-only and calls only the
+    // device's own SIMD-safe fast_read. Returns 0 handled, 1 for the helper.
+    mov x0, x28
+    ldr x1, [x28, #0x128]        // guest address
+    ldr x15, [x28, #0x118]
+    ubfx x2, x15, #52, #6        // hv_tlb_refill flags (write, table, log2 bytes)
+    ldr x3, [x28, #0x120]
+    lsr x3, x3, #32              // the guest instruction
+    lsl x4, x15, #16
+    asr x4, x4, #16              // the guest PC, sign-extended from the record's 48 bits
+    bl _hv_mem_fast_device
+    mov x7, #2
+    sub x7, x7, x0               // 0 handled -> 2 (join); 1 not handled -> 1 (helper)
+    b Lmemslow_restore
 Lmemslow_helper:
     // Full helper path: guest x0/x1 were restored above; save everything and call hv_helper.
     stp x0, x1, [x28]

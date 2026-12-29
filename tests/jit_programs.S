@@ -332,6 +332,14 @@ PROGRAM hoistkick
     mov x4, #0
 END hoistkick
 
+PROGRAM barrier
+    mov x0, #1
+    dsb sy
+    mov x0, #2
+    dsb ish
+    mov x0, #3
+END barrier
+
     .p2align 14
 _xpage_far_fn:
     add x0, x0, #7

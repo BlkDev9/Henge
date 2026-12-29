@@ -103,6 +103,9 @@ int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
+/* A simple GPR load from a device with a SIMD-safe fast_read (HvMmio.fast_read): 0 when completed,
+   1 for the helper. Called from hv_memslow_thunk with the guest's SIMD registers live. */
+int hv_mem_fast_device(HvCpu *cpu, uint64_t va, uint32_t rflags, uint32_t insn, uint64_t pc);
 /* A grouped access's whole-range TLB miss: fill the page for va and say 0 when the hot range
    check (len up to 4096, table 0..2, write bit) now passes, else 1 for the dispatcher's plain block. */
 int hv_tlb_group_refill(HvCpu *cpu, uint64_t va, uint32_t params);

@@ -84,6 +84,12 @@ enum EngineTuning {
             Knob(name: "HV_UNIT", title: "Translate a page's block starts together",
                  detail: "A user page's other plausible block starts are translated in one pass, with the page's own branches linked directly between its blocks instead of through the dispatcher.",
                  on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_AOT", title: "Place a page's cached starts ahead",
+                 detail: "When a page is first translated, its other plausible block starts are placed from the translation cache before the Mac asks for them, instead of only being recorded: after the page's first touch, a return or an indirect branch into the same code finds its block already in the cache. Covers what the page-unit pass does not (an unanchored mapping, a trace or a verbose run, a region without a unit array). Needs the translation cache.",
+                 on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_ASYNC", title: "Place a page's starts off the CPU thread",
+                 detail: "Runs that page pass (the unit pass, or the cached starts the switch above places) on a worker thread at utility class instead of on the Mac's own CPU thread, so an app launch does not stall the vCPU while a page's other starts are placed. The blocks and words are the same; a pass the worker has not reached yet still translates each block on demand.",
+                 on: "1", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Memory and TLB", symbol: "memorychip", knobs: [
             Knob(name: "HV_WC", title: "Remember page-table walks",
@@ -104,6 +110,9 @@ enum EngineTuning {
             Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
                  detail: "xnu sends a local TLBI VMALLE1 after nearly every process switch; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. The skip is checked: one flush in 128 is verified against the page tables first, and the flush is done when any entry it kept is out of date.",
                  on: "2", off: "0", defaultOn: true),
+            Knob(name: "HV_TLBI_DEFER", title: "Wait for remote TLBIs at the barrier",
+                 detail: "A broadcast TLBI is acknowledged by the other CPUs at the DSB after it, as the architecture specifies, instead of at the TLBI instruction: a run of TLBIs waits once and the round trip overlaps the instructions in between. A DSB with nothing pending is a single inline test.",
+                 on: "1", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Code cache", symbol: "chevron.left.forwardslash.chevron.right", knobs: [
             // hv-revive-ab's own knob: the branch's engine has it, so the branch's screen has to,

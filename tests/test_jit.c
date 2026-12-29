@@ -18,6 +18,7 @@ DECLARE_PROGRAM(pac);
 DECLARE_PROGRAM(hop);
 DECLARE_PROGRAM(xpage);
 DECLARE_PROGRAM(hoistkick);
+DECLARE_PROGRAM(barrier);
 extern const char jit_programs_begin[], jit_programs_finish[];
 
 /* run_jit's setup: x0 names the CPU the run will use, for the store the
@@ -28,7 +29,7 @@ static const TestProgram programs[] = {
     TEST_PROGRAM(arith),   TEST_PROGRAM(loop),   TEST_PROGRAM(condbr),
     TEST_PROGRAM(csel_ops), TEST_PROGRAM(bl_sub), TEST_PROGRAM(simd_fp),
     TEST_PROGRAM(stolen),  TEST_PROGRAM(pcrel),  TEST_PROGRAM(long_block), TEST_PROGRAM(pstate_bits),
-    TEST_PROGRAM(hop), TEST_PROGRAM(xpage),
+    TEST_PROGRAM(hop), TEST_PROGRAM(xpage), TEST_PROGRAM(barrier),
 };
 
 /* The hot branch and its exit can straddle B's 128 MiB limit. Each word
@@ -1009,6 +1010,59 @@ static int test_unit_links_same_segment(void) {
     return bad;
 }
 
+/* HV_TLBI_DEFER: a DSB with no deferred acknowledgement pending is the guest's own DSB (no helper);
+   with one pending it takes HV_OP_BARRIER, waits for it (hv_tlbi_sync_pending, which is what
+   hv_tlbi_defer_sync's list is drained by) and only then completes. The barrier program's two DSBs
+   run both ways; a parked second CPU stands in for the target of a posted TLBI (a target that is
+   not running costs the sync nothing, and hv_cpu_sync finishes as soon as its tlb_live is clear). */
+static int test_barrier_defer(void) {
+    static HvMachine m;
+    static HvCpu cpu, target;
+    static const TestProgram bp = TEST_PROGRAM(barrier);
+    static HvCpu init;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)jit_programs_begin, jit_programs_finish - jit_programs_begin,
+                       (void *)jit_programs_begin, 1);
+    m.chain = 1;
+    m.stop_pc = (uint64_t)(uintptr_t)bp.end;
+    m.stats_interval = 1000000;
+    int bad = 0;
+    /* parked target for the deferred list */
+    hv_cpu_reset_index(&target, &m, 1);
+    __atomic_store_n(&target.pc_state->tlb_live, 0, __ATOMIC_SEQ_CST);
+    uint64_t before_barrier = m.stats.helper[HV_OP_BARRIER];
+    HvStats s0, s1;
+    hv_stats_total(&m, &s0);
+    (void)before_barrier;
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 61, 0x100000);
+    /* fast path: nothing pending */
+    hv_cpu_reset(&cpu, &m);
+    cpu.x[0] = init.x[0];
+    cpu.pc = (uint64_t)(uintptr_t)bp.start;
+    int r = hv_run(&cpu);
+    hv_stats_total(&m, &s1);
+    bad |= r != HV_EXIT_HALT || cpu.x[0] != 3;
+    bad |= s1.helper[HV_OP_BARRIER] != s0.helper[HV_OP_BARRIER];
+    /* slow path: one deferred acknowledgement, taken by the first DSB */
+    hv_cpu_reset(&cpu, &m);
+    cpu.x[0] = init.x[0];
+    cpu.pc = (uint64_t)(uintptr_t)bp.start;
+    cpu.tlbi_pend = 1;
+    cpu.npend_sync = 1;
+    cpu.pend_sync[0].target = &target;
+    cpu.pend_sync[0].seq = 0;
+    r = hv_run(&cpu);
+    hv_stats_total(&m, &s1);
+    bad |= r != HV_EXIT_HALT || cpu.x[0] != 3;
+    bad |= cpu.tlbi_pend != 0 || cpu.npend_sync != 0;
+    bad |= s1.helper[HV_OP_BARRIER] == s0.helper[HV_OP_BARRIER];
+    m.stats_interval = 0;
+    hv_machine_free(&m);
+    printf("deferred TLBI sync at DSB (fast inline, helper when pending): %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     static HvMachine m;
@@ -1046,6 +1100,7 @@ int main(void) {
         }
     }
     failed += test_chain_stubs(&m, sp);
+    failed += test_barrier_defer();
     /* The hoisted loop exit's asked side (HV_HOIST_CHECK): the guest sets
        exit_req itself, mid-block, before its backward branch, so the JIT runs
        the hoisted check's cold path (re-test, then out at the branch's target

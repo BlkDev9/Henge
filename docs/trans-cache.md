@@ -119,7 +119,10 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 27, whose entries carry a 24-bit fingerprint of the block's first words
+The format is at version 28: a DSB's plan carries the `HV_OP_BARRIER` helper record (op 14) where
+versions through 27 held the bare barrier word, since a DSB must wait for any deferred broadcast
+TLBI acknowledgement the CPU still owes (`docs/architecture.md`, `HV_TLBI_DEFER`). Version 27's
+entries carry a 24-bit fingerprint of the block's first words
 (record bytes 37..39; the `used` mark moves to the top bit of `plan_len`), and whose content and
 spill keys include it: a one-page user anchor makes a block's invariant just its in-page offset, so
 plans of every code page at that offset share one key, and without the fingerprint the content
