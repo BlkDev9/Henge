@@ -751,10 +751,12 @@ static void evict_drain(HvMachine *m, uint64_t deadline, uint32_t gap) {
             hv_ret_evict_clear(m->cpus[i]);
             m->percpu[i].jc_epoch++;
         }
+    hv_tr_lock(m, HV_TR_EVICT_BLOCKS); /* the async worker's placement may not straddle the handover */
     m->evict_state = 0;
     __atomic_store_n(&m->evict_resume_at, 0, __ATOMIC_RELAXED);
     hv_jit_evict_done(&m->jit); /* the writer may have the segment from here; its filling comes next */
     __atomic_store_n(&m->evict_hurry, 0, __ATOMIC_RELAXED); /* room again (the segment just came back): gaps are worth it */
+    hv_tr_unlock(m);
 }
 
 void hv_evict_blocks(HvMachine *m) {

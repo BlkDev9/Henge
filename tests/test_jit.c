@@ -1,7 +1,9 @@
 #include "harness.h"
 #include "translate.h"
 
+#include <pthread.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 DECLARE_PROGRAM(arith);
 DECLARE_PROGRAM(loop);
@@ -1073,6 +1075,57 @@ static int test_unit_stale_publish(void) {
     return bad;
 }
 
+/* The async page worker is not one of the CPUs stop_the_world parks, so its placement takes the
+   translation lock: it cannot reserve space or write code across evict_next's epoch bump, a flush's
+   ring reset, or evict_done's handover (the writer refilling the segment under its stale placement). */
+typedef struct {
+    HvMachine *m;
+    const uint32_t *code;
+    HvRam *ram;
+    uint64_t va, pa;
+    int emitted, placed, failed;
+} WorkerPlace;
+static void *worker_place(void *arg) {
+    WorkerPlace *w = arg;
+    HvBlock nb = { .va = w->va, .pa = w->pa, .flags = 0, .gen = 0, .ram = w->ram, .maker = 1 };
+    if (hv_translate_emit(w->m, &nb, w->code, 4096) != 0) { w->failed = 1; return NULL; }
+    __atomic_store_n(&w->emitted, 1, __ATOMIC_RELEASE);
+    if (hv_translate_place(w->m, &nb) != 0) { w->failed = 1; return NULL; }
+    __atomic_store_n(&w->placed, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+static int test_worker_place_lock(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    uint32_t *code = aligned_alloc(16384, 16384);
+    if (!code) return 1;
+    for (int i = 0; i < 4096; i++) code[i] = 0x91000400u; /* add x0, x0, #1 */
+    hv_machine_add_ram(&m, (uint64_t)(uintptr_t)code, 16384, code, 1);
+    hv_jit_ring(&m.jit, 4);
+    uint64_t pa = (uint64_t)(uintptr_t)code;
+    WorkerPlace w = {.m = &m, .code = code, .ram = hv_ram_lookup(&m, pa), .va = pa, .pa = pa};
+    int bad = !w.ram;
+    hv_tr_lock(&m, HV_TR_PUBLISH);
+    pthread_t th;
+    int made = pthread_create(&th, NULL, worker_place, &w) != 0;
+    bad |= made;
+    if (!made) {
+        for (int n = 0; n < 2000 && !__atomic_load_n(&w.emitted, __ATOMIC_ACQUIRE); n++) usleep(1000);
+        bad |= !__atomic_load_n(&w.emitted, __ATOMIC_ACQUIRE);
+        usleep(20000);
+        bad |= __atomic_load_n(&w.placed, __ATOMIC_ACQUIRE) != 0; /* the emit is done; the place waits on tr_mu */
+    }
+    hv_tr_unlock(&m);
+    if (!made) {
+        pthread_join(th, NULL);
+        bad |= __atomic_load_n(&w.placed, __ATOMIC_ACQUIRE) != 1 || w.failed;
+    }
+    hv_machine_free(&m);
+    free(code);
+    printf("a worker's placement holds the translation lock: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* HV_UNIT over a ring of two segments: a unit link is a plain B with no slot to unchain it, so the
    unit's linker patches one only between blocks of the same JIT segment (its chunk's segment). A
    unit that outgrows its code chunk takes its next chunk from the ring (in the app every segment
@@ -1420,6 +1473,7 @@ int main(void) {
     failed += test_pinned_tier();
     failed += test_unit_page();
     failed += test_unit_stale_publish();
+    failed += test_worker_place_lock();
     failed += test_unit_links_same_segment();
     failed += test_knob_cache_reset();
     printf("%zu programs x 2 seeds, %d failures, %d blocks translated\n", count, failed, m.nblocks);

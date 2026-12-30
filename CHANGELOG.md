@@ -6,6 +6,51 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The async page pass places under the translation lock, so a segment taken back cannot be refilled under it
+- The 2026-12-30 field log on `0711cef` (build `0.3.5 (101) 0711cefcaa5d`, iPad16,3 iPadOS 27.3,
+  macOS 15 guest Mac14,2, 4 CPUs, 2048 MB RAM, 1024 MB JIT region, `HV_PIN_MB=512`,
+  `HV_TRANS_CACHE_SPILL_MB=1024`, `HV_UNIT=1`, `HV_AOT=1`, `HV_ASYNC=1`, `HV_EVICT_INC=1`,
+  `HV_JIT_IMAGE=1`, `HV_STATS=0`, cold cache) ran about 190 s and then crashed `signal 11 in
+  translated code`: `exception: esr 92000046 (data abort, lower EL, DFSC 6, write), far 34677b`;
+  `full flushes 1, evictions 101`, ring 64 x 2097152 words (512 MB), `used 73662464 end 77594624
+  wrapped 1 fill seg 39, seq 101 moved 99, blocks 4678504`. pc is rx+0x6f50848 (segment 13, chunk 7
+  +0x50848), the owning block va 1d221ef78 flags 0x30 (EL0 DZE+UCI), 4 insns, gen 1, code at
+  rx+0x6f50848 with pc rx+0 into it; `x6=0x372531dec, x7=0x34677b, x15=pc, x28=0x17d85b000`; and
+  `ijc table 0 set 14312 way 0 holds rx+0x6f50848` (tag `b8be0001d221ef78`, current salt
+  `b8be000000000000`, so the entry is live). The word at pc is `stp x6,x15,[x7]`, right after the
+  `ldr x6,[salt]; eor x6,x6,x30` tail of a `put_call`'s fast-path return-table store: the entry
+  was a block start whose code had been overwritten by another block's put_call store, so the
+  first instruction stored the stale guest scratch (`x7`) and faulted.
+- How it happens: the previous fix made the async worker's *publish* check its placement's
+  generation and epoch under the translation lock, but `hv_translate_place` itself still ran
+  outside that lock. The worker is not one of the CPUs `stop_the_world` parks, so a placement
+  could reserve a chunk and then be preempted across `evict_next`'s epoch bump, the eviction's
+  slices and `evict_done`'s handover: the writer refilled that segment, a new live block was placed
+  at the old code address, and the worker's delayed `hv_jit_write` then overwrote it with the old
+  block's words (the publish was rejected as stale afterwards, but the damage to the ring was
+  already done). A placement also could not straddle a full flush's `hv_jit_reset` and image
+  restore, which write the region the same way.
+- `core/translate.c`: `hv_translate_place` takes the translation lock (`HV_TR_PUBLISH`, with
+  `record_plan` kept before the lock) when `hv_self` is NULL, which is the async worker and the
+  test thread; a CPU's placement is already covered because `stop_the_world` waits for the CPU to
+  park, after its publish. The lock covers `place_gen`/`chunk_take`, the early-chain slot updates,
+  and the block and chunk-trampoline writes. `discard_placed_slots` replaces the stale publish
+  path's `hv_translate_discard_slots`: when the full-flush generation changed, a flush restarted
+  slot numbering and the image or a new block may own those indices, so it leaves them alone;
+  with the generation unchanged an eviction frees only committed slots, so the placement's own are
+  still its to clear. `core/dispatch.c`: `evict_drain` takes the translation lock around the
+  `evict_state` flip and `hv_jit_evict_done`, so the worker's placement cannot straddle the
+  handover; `evict_begin` already held it from `evict_next` to the state flip, and the full flush
+  calls `hv_flush_blocks` and the image hook under it. `tests/test_jit.c`: new
+  `test_worker_place_lock` holds the translation lock on the main thread, emits a block on a
+  pthread (`hv_self` NULL), checks the placement waits on the lock, and joins after the unlock.
+- Verified on the build Mac: `test_jit` (13 programs x 2 seeds, 361 blocks, 0 failures, including
+  the new test), `test_aot`, `test_jit_image`, `test_mmu`, `test_boot27`, `test_trans_cache`,
+  `test_mem`, `test_exc`, `test_workload`, `test_operands`, `test_classify`, `test_code_hash` and
+  `make ios-sim-lib IOS_STUBS=1` all pass/build. Not booted in a guest: the next long log after
+  many evictions should show no mid-block or overwritten block entry. `docs/architecture.md` says
+  how the worker's placement and the eviction's handover share the translation lock.
+
 ### The async page pass does not publish a block or link whose segment was taken back while it placed
 - The 2026-12-30 field log on `f414d62` (build `0.3.5 (101) f414d6277509`, iPad16,3 iPadOS 27.3,
   macOS 15 guest Mac14,2, 4 CPUs, 2048 MB RAM, 1024 MB JIT region, `HV_PIN_MB=512`,

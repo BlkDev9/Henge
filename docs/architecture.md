@@ -193,7 +193,15 @@ being taken back) is discarded instead of published into code the writer is
 refilling, and an exit whose early-chained target's segment epoch moved is put
 back on its stub. `evict_begin` holds the translation lock from before phase 0's
 hash unlink to the state flip, so the worker's hash insert and incoming-list
-append cannot race them.
+append cannot race them. The worker's placement itself also takes the translation
+lock (`hv_translate_place` when `hv_self` is NULL, around `chunk_take` and the code
+writes), and `evict_drain` holds it across the state flip and `hv_jit_evict_done`:
+the worker's reservation and writes cannot straddle an epoch bump or the handover
+of the segment to the writer, which would let its code land in a segment already
+refilled under a live block. A full flush's ring reset and image restore are under
+the same lock. A stale placement whose full-flush generation changed leaves the
+slot numbers the flush restarted alone (`discard_placed_slots`) instead of clearing
+indices a new block may own.
 
 `HvMmio.fast_read` lets a device answer a simple GPR load without the helper's
 save and restore of all 32 Q registers: `hv_mem_fast_device` (`core/mmu.c`,

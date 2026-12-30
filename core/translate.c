@@ -3553,6 +3553,14 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     /* One placement consumes the plan flag: after this the buffer is either placed or abandoned,
        and placement has patched its words, so they must never be written to the cache again. */
     e->replaying = 0;
+    /* The async page pass places outside the CPUs stop_the_world parks: without the translation lock
+       its reservation and code writes can straddle evict_next's epoch bump, the full flush's ring
+       reset, or evict_done's handover, and land in a segment the writer has already refilled under
+       another live block. A CPU's placement is safe because stop_the_world waits for it to park
+       (after its publish). record_plan stays outside the lock so the cache's own lock work does
+       not hold off a stop. */
+    int locked = hv_self == NULL;
+    if (locked) hv_tr_lock(m, HV_TR_PUBLISH);
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold, *tramp = NULL;
     int pin = hv_translate_block_pins(m, b->va, b->flags) && !(b->maker & HV_MAKER_NOGROUP);
@@ -3560,7 +3568,10 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
        a publish later checks them to know whether an eviction or flush has taken the code away. */
     uint32_t place_gen = (uint32_t)__atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
     if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, pin) != 0) {
-        if (!pin || chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, 0) != 0) return -1;
+        if (!pin || chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, 0) != 0) {
+            if (locked) hv_tr_unlock(m);
+            return -1;
+        }
         pin = 0;
     }
     e->place_pinned = pin;
@@ -3712,6 +3723,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         m->slot_stub[e->site[k].slot] = hv_slot_enc(m, (e->site[k].stub_cold ? cold : dst) + e->site[k].stub);
         m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? hv_slot_enc(m, dst + e->site[k].cond_at) : 0u;
     }
+    if (locked) hv_tr_unlock(m);
     return 0;
 }
 
@@ -3732,6 +3744,19 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
    executes (the mark's second sighting). Runs once per page: the caller passes it only when it
    had just marked the page as carrying code. Nothing is placed, so no JIT region, no exits and
    no chains: the slots the emitter took for the plans' exits go straight back. */
+/* Discard the slots a placement took when it is dropped before publication. A full flush restarted
+   the slot numbers from zero, and the image restore or a new block may own these indices now, so a
+   placement from before it leaves them alone; an eviction frees only slots its committed blocks
+   owned, so a placement's own slots are still its to clear. Called under the translation lock. */
+static void discard_placed_slots(HvMachine *m) {
+    Emit *e = &E;
+    if (e->place_gen != (uint32_t)__atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)) {
+        e->nsite = 0;
+        return;
+    }
+    hv_translate_discard_slots(m);
+}
+
 /* Publish a block whose words hv_translate_place already put in the JIT region, as a plain block
    of this CPU's: a pre-placed block's exits chain normally (no page-unit links are part of it).
    This is the dispatcher's publish tail (core/dispatch.c) with the room and duplicate checks
@@ -3743,7 +3768,7 @@ static int preplace_publish(HvMachine *m, HvRam *ram, uint64_t pg, HvBlock *nb, 
     hv_tr_lock(m, HV_TR_PUBLISH);
     if (m->flush_pending || __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
         hv_translate_placed_stale(m)) {
-        hv_translate_discard_slots(m);
+        discard_placed_slots(m);
         hv_tr_unlock(m);
         return 0;
     }
@@ -4001,7 +4026,7 @@ static int hv_translate_unit_try_impl(HvMachine *m, uint32_t cpu_index, uint64_t
         hv_tr_lock(m, HV_TR_PUBLISH);
         if (m->flush_pending || __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
             hv_translate_placed_stale(m)) {
-            hv_translate_discard_slots(m);
+            discard_placed_slots(m);
             n_unit_links = links_before;
             hv_tr_unlock(m);
             break;
