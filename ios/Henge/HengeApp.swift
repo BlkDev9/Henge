@@ -75,8 +75,11 @@ struct RootView: View {
     /// lost. Set by the action's own path, cleared when the flight ends.
     @State private var startPending = false
     /// Where each hero picture sits in the window, in global points: the start's flying
-    /// copy leaves from exactly that rectangle, corner radius and all.
-    @State private var previewFrames: [UUID: CGRect] = [:]
+    /// copy leaves from exactly that rectangle, corner radius and all. Kept in a box, not
+    /// state: the preference lands here on every scroll frame, and only the flights read
+    /// it (startPressed, startMac, closeSession) when they are asked for — a state copy
+    /// re-ran the whole root for every frame of a scroll to keep itself current.
+    @State private var previewStore = PreviewFrameStore()
     @State private var tab = Tab.macs
     /// The page the screen shows, and whether it is leaving: a switch fades the page
     /// leaving to nothing first, and `pageOn` takes the chosen one exactly then — the
@@ -295,9 +298,9 @@ struct RootView: View {
             titleBlock = block
         }
         .onPreferenceChange(PreviewFrameKey.self) { frames in
-            // Where the hero's pictures sit: the start's flying copy leaves from exactly
+            // Where the hero pictures sit: the start's flying copy leaves from exactly
             // these rectangles. Frames are kept for Macs that are off screen.
-            for (id, frame) in frames where frame.width > 0 { previewFrames[id] = frame }
+            for (id, frame) in frames where frame.width > 0 { previewStore.frames[id] = frame }
         }
         // The pill's choice switches the page, but not at once: the page leaving fades
         // to nothing first, and the chosen one arrives the moment it has (`switchPage`).
@@ -312,13 +315,13 @@ struct RootView: View {
             for _ in 0..<100 {
                 guard !Task.isCancelled else { return }
                 if JITBootstrap.prewarmed || JITBootstrap.isLive {
-                    jit.objectWillChange.send()
+                    jit.noteReady()
                     return
                 }
                 if JITBootstrap.debuggedFlag || JITBootstrap.canGrantOwnJIT {
                     JITBootstrap.prewarm()
-                    // Readiness lives outside the observable coordinator.
-                    jit.objectWillChange.send()
+                    // Readiness lives outside the observable coordinator; it publishes here.
+                    jit.noteReady()
                     return
                 }
                 do { try await Task.sleep(nanoseconds: 100_000_000) }
@@ -417,8 +420,8 @@ struct RootView: View {
     /// before the page's fade draws its first frame for the same reason.
     private func closeSession() {
         guard let mac = running, !sessionDown else { return }
-        guard !reduceMotion, previewFrames[mac.id] != nil,
-              let picture = UIImage(contentsOfFile: MacPreview.file(for: mac).path) else {
+        guard !reduceMotion, previewStore[mac.id] != nil,
+              let picture = MacPreview.image(for: mac) else {
             running = nil
             // The page comes back as the session goes, even when there was no preview to
             // fly: a close that left `pageHidden` set hid every page behind it. Its size
@@ -484,8 +487,8 @@ struct RootView: View {
         if down {
             guard running == nil, BootFlight.shared.mac == nil,
                   BootFlight.shared.pressed == nil else { return }
-            let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-            guard !reduceMotion, image != nil, previewFrames[mac.id] != nil else { return }
+            let image = MacPreview.image(for: mac)
+            guard !reduceMotion, image != nil, previewStore[mac.id] != nil else { return }
             BootFlight.shared.bounce = 1
             BootFlight.shared.image = image
             BootFlight.shared.pressed = mac
@@ -523,8 +526,8 @@ struct RootView: View {
         // the zoom picks up from it the moment it lifts — it scales up at once, with no
         // give to wait out after the tap. The press's hold ends here.
         if BootFlight.shared.pressed?.id == mac.id, BootFlight.shared.mac == nil, !zoomOut {
-            let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-            if reduceMotion || image == nil || previewFrames[mac.id] == nil {
+            let image = MacPreview.image(for: mac)
+            if reduceMotion || image == nil || previewStore[mac.id] == nil {
                 // The preview cannot fly after all: the bounce comes back and the start
                 // falls to the plain path below.
                 BootFlight.shared.pressed = nil
@@ -538,8 +541,8 @@ struct RootView: View {
             }
         }
         guard BootFlight.shared.mac == nil else { return }
-        let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
-        guard !reduceMotion, image != nil, previewFrames[mac.id] != nil else {
+        let image = MacPreview.image(for: mac)
+        guard !reduceMotion, image != nil, previewStore[mac.id] != nil else {
             // No preview to fly (or Reduce Motion): the session opens with its own fade-in.
             // The page and the pill are hidden first so `pageHidden` means one thing —
             // a session is up — and the pill fades back in with the page when it closes
@@ -628,7 +631,7 @@ struct RootView: View {
     /// drawn from `BootFlight.shared` (`BootZoomOverlay`): the press-down that fills it
     /// re-renders the overlay alone, nothing under the pressed button.
     private var bootZoomOverlay: some View {
-        BootZoomOverlay(zoomOut: zoomOut, previewFrames: previewFrames)
+        BootZoomOverlay(zoomOut: zoomOut, frames: previewStore)
     }
 
     /// One tab's page, kept alive so its state survives a switch. It fades in with the same
@@ -1043,6 +1046,16 @@ struct PageArrive: ViewModifier, Animatable {
     @Published var bounce: Double = 1
 }
 
+/// Where each hero picture sits in the window, kept without invalidating anything: the
+/// preference writes land here on every scroll frame, and the flights read the box when
+/// they are asked for. A state copy re-ran the whole root for every frame of a scroll to
+/// keep itself current; the flights need the frames at their own moment, not the root
+/// re-rendering for every scroll to hold them.
+final class PreviewFrameStore {
+    var frames: [UUID: CGRect] = [:]
+    subscript(_ id: UUID) -> CGRect? { frames[id] }
+}
+
 /// The start's and close's flying preview, always in the stack: an empty, clear stand-in
 /// while nothing flies. It draws from `BootFlight.shared` — the Mac, the picture and the
 /// bounce the press-down fills — plus the root's flight flags, passed in: the model's
@@ -1052,7 +1065,7 @@ struct PageArrive: ViewModifier, Animatable {
 private struct BootZoomOverlay: View {
     @ObservedObject private var flight = BootFlight.shared
     let zoomOut: Bool
-    let previewFrames: [UUID: CGRect]
+    let frames: PreviewFrameStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1069,7 +1082,7 @@ private struct BootZoomOverlay: View {
 
     @ViewBuilder private var previewCopy: some View {
         if let mac = flight.mac, let image = flight.image,
-           let source = previewFrames[mac.id] {
+           let source = frames[mac.id] {
             GeometryReader { geo in
                 let origin = geo.frame(in: .global).origin
                 // The hero picture's rectangle in this overlay's own space, wherever the

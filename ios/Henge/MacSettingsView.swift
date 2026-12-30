@@ -342,7 +342,7 @@ struct MacSettingsView: View {
             DeskHeading("Storage", symbol: "internaldrive")
             VStack(spacing: 11) {
                 HStack {
-                    Text("\(ByteText.floored(mac.bytesUsed)) used").font(.system(size: 16))
+                    Text("\(ByteText.floored(machines.bytesUsed(for: mac))) used").font(.system(size: 16))
                     Spacer()
                     Text("of \(ByteText.floored(mac.diskBytes))").font(.system(size: 16)).foregroundStyle(Desk.dim)
                 }
@@ -431,7 +431,7 @@ struct MacSettingsView: View {
     /// the inline Double(max(mac.diskBytes, 1)) spelling is another expression the type checker works through in the view.
     /// max(mac.diskBytes, 1) and the condition below agree on every Int64, negative sizes included.
     private var diskUsedFraction: Double {
-        Double(mac.bytesUsed) / Double(mac.diskBytes > 0 ? mac.diskBytes : 1)
+        Double(machines.bytesUsed(for: mac)) / Double(mac.diskBytes > 0 ? mac.diskBytes : 1)
     }
 
     /// The memory figure and the Memory stepper's value, in GB. The stepper takes an explicitly typed Binding, for the

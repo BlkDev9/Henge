@@ -3672,11 +3672,14 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         m->slots[slot] = hv_slot_enc(m, code);
         uint32_t at = e->site[k].at;
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
-        if (off >= -(1 << 25) && off < (1 << 25)) {
+        /* As chain(): a direct B only to a target that cannot outlive the site (the pinned tier, or
+           this block's own segment); another segment's chain stays in the slot. */
+        int may_patch = tseg == HV_JIT_PIN_SEG || tseg == e->place_seg;
+        if (may_patch && off >= -(1 << 25) && off < (1 << 25)) {
             (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
             e->site[k].patched = 1;
         }
-        if (e->site[k].has_cond && hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at)))
+        if (may_patch && e->site[k].has_cond && hv_branch_retarget(&e->hot[e->site[k].cond_at], code - (dst + e->site[k].cond_at)))
             e->site[k].patched = 1;
         if (m->stats_interval) m->stats.chained_early++;
     }
@@ -3792,6 +3795,7 @@ static int preplace_publish(HvMachine *m, HvRam *ram, uint64_t pg, HvBlock *nb, 
     if (dst) {
         *dst = *nb;
         m->block_cold[dst - m->blocks] = hv_translate_placed_cold(); /* the placed-code image reads it (core/jit_image.c) */
+        hv_seg_space_note(m, dst->code, (nb->flags & HV_BLOCK_EL1) || !hv_self ? ~0ull : hv_space_key(hv_self));
         m->nblocks++;
         m->stats.translations++;
         m->stats.aot_placed++;
@@ -4039,6 +4043,7 @@ static int hv_translate_unit_try_impl(HvMachine *m, uint32_t cpu_index, uint64_t
                 if (dstb) {
                     *dstb = nb[nplaced];
                     m->block_cold[dstb - m->blocks] = hv_translate_placed_cold(); /* the placed-code image reads it (core/jit_image.c) */
+                    hv_seg_space_note(m, dstb->code, (dstb->flags & HV_BLOCK_EL1) || !hv_self ? ~0ull : hv_space_key(hv_self));
                     m->nblocks++;
                     m->stats.translations++;
                     dstb->next = m->hash[hh];

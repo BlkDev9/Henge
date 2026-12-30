@@ -42,7 +42,6 @@ struct HomeView: View {
             .first?.safeAreaInsets.top ?? 0)
     }
     @State private var picking = false
-    @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
     @State private var path = NavigationPath()
     /// The Macs' pictures sit in the hero slot and the list rows: the switch flies the
@@ -61,30 +60,15 @@ struct HomeView: View {
     @State private var heroWords: VirtualMac?
     /// Where each minimised row's picture and the hero picture sit in the window, read off
     /// the views themselves for the swap: the flight is drawn between those rectangles.
-    /// Two maps, not one: a Mac's row slot and its hero slot are different rectangles, and
-    /// a Mac moves from one to the other on every swap — one map per key would keep the
+    /// Two dicts, not one: a Mac's row slot and its hero slot are different rectangles, and
+    /// a Mac moves from one to the other on every swap — one dict per key would keep the
     /// wider hero rect for a Mac now in the list, and the next flight would measure
-    /// hero→hero, with nothing to travel.
-    @State private var heroFrames: [UUID: CGRect] = [:]
-    @State private var rowFrames: [UUID: CGRect] = [:]
-    /// The hero picture's height for the Mac on show, as last drawn: the heights on either
-    /// side of a swap are measured against it, never guessed.
-    @State private var heroPictureHeight: CGFloat = 0
+    /// hero→hero, with nothing to travel. Kept in a box, not state: the preferences land
+    /// here on every scroll frame, and only the swap reads them (`switchTo`) when it is
+    /// asked for — state copies re-ran the whole page for every frame of a scroll to keep
+    /// themselves current.
+    @State private var swapStore = SwapFrameStore()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// How far the page has scrolled from the header's rest place: negative while the
-    /// page overscrolls down past its top, 0 at rest, positive under the tabs. The
-    /// title is drawn in the header itself, one view with the page — it moves, fades
-    /// and scales exactly as the page does — so the reading stays here.
-    @State private var headerScroll: CGFloat = 0
-    @State private var headerRest: CGFloat?
-    @State private var headerWidth: CGFloat = 0
-    @State private var headerTitleSize: CGSize = .zero
-    @State private var headerPinned = false
-    /// The version swaps for the build's commit for two seconds; tapping the commit copies it,
-    /// and the copy icon is a checkmark while it says so.
-    @State private var commitShown = false
-    @State private var commitCopied = false
-    @State private var commitHide: Task<Void, Never>?
 
     /// The Mac on show: the one picked, or the one used last. The card takes the incoming
     /// Mac on the tap frame itself — its words wait for the pictures to cover them
@@ -145,7 +129,7 @@ struct HomeView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 14) {
-                        header
+                        HomeHeader(jitReady: jit.ready)
                         notices
                         if let mac {
                             // Another Mac takes the hero in one move rather than popping:
@@ -158,7 +142,7 @@ struct HomeView: View {
                                 hero(mac)
                                     .padding(.bottom, 14)
                                 HStack(spacing: 10) {
-                                    FactTile(title: "Disk", value: ByteText.floored(mac.bytesUsed))
+                                    FactTile(title: "Disk", value: ByteText.floored(machines.bytesUsed(for: mac)))
                                     FactTile(title: "Last used", value: mac.lastUsedText)
                                 }
                                 .padding(.bottom, 14)
@@ -258,7 +242,7 @@ struct HomeView: View {
                         .background { PageLeaving { if pushed { pushed = false } } }
                 }
                 .onPreferenceChange(HeroSwitchFrameKey.self) { frames in
-                    for (id, frame) in frames where frame.width > 0 { heroFrames[id] = frame }
+                    for (id, frame) in frames where frame.width > 0 { swapStore.hero[id] = frame }
                 }
                 .onPreferenceChange(RowSwitchFrameKey.self) { frames in
                     for (id, frame) in frames where frame.width > 0 {
@@ -269,8 +253,8 @@ struct HomeView: View {
                         // rect, off the slot that moved back under it. The picture slot's
                         // width is fixed (44 points), so a narrower frame is only ever the
                         // press; the last full-size rect, from the same place, is kept.
-                        if let kept = rowFrames[id], frame.width < kept.width - 0.5 { continue }
-                        rowFrames[id] = frame
+                        if let kept = swapStore.row[id], frame.width < kept.width - 0.5 { continue }
+                        swapStore.row[id] = frame
                         // A swap before its flight `flying` is set, 40 ms in: the incoming
                         // picture leaves from the row of the Mac pressed, which the swap turns
                         // into the hero — but the outgoing picture lands in the row just born
@@ -295,12 +279,6 @@ struct HomeView: View {
                 .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                     if case let .success(url) = result { machines.importFolder(url) }
                 }
-                .task {
-                    while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
-                        jitReady = JITBootstrap.ready
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    }
-                }
             }
         }
     }
@@ -315,150 +293,6 @@ struct HomeView: View {
     /// from under the pill.
     private func beginStart(_ mac: VirtualMac) {
         start(mac)
-    }
-
-    /// The title, the build's version beside it (tap for the commit; tap the commit to copy it,
-    /// with a copy icon beside it), and the JIT state under it.
-    private var header: some View {
-        let collapsed: CGFloat = headerPinned ? 1 : 0
-        let scroll = headerScroll
-        let blockScale: CGFloat = scroll < 0
-            ? Desk.titleScale(pinned: false, offset: scroll) : 1
-        let pinScale: CGFloat = headerPinned ? Desk.titlePinnedScale : 1
-        // Centred as it pins, and held `titleCollapse` points above its rest place on
-        // screen while the page scrolls under it — the same pin the tab title had.
-        let x = collapsed * ((headerWidth - headerTitleSize.width * pinScale) / 2 - 8)
-        let y = headerPinned ? scroll - Desk.titleCollapse : 0
-        return ZStack(alignment: .topLeading) {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    // The title's layout place: its width keeps the version beside it.
-                    Text("Henge")
-                        .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                        .lineLimit(1)
-                        .opacity(0)
-                        .accessibilityHidden(true)
-                    Button {
-                        if commitShown { copyCommit() } else { showCommit() }
-                    } label: {
-                        ZStack(alignment: .leading) {
-                            Text(HengeBuild.version).opacity(commitShown ? 0 : 1)
-                            HStack(spacing: 4) {
-                                Text(HengeBuild.commit)
-                                Image(systemName: commitCopied ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .accessibilityHidden(true)
-                            }
-                            .opacity(commitShown ? 1 : 0)
-                        }
-                        .font(.system(size: 15, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Desk.dim)
-                        .animation(reduceMotion ? nil : DeskMotion.glide, value: commitShown)
-                    }
-                    .buttonStyle(.plain)
-                    // As the title pins, the version and commit blur out with it, so neither
-                    // stands beside the pinned title on its own. A tap only answers while it
-                    // is still read.
-                    .blur(radius: reduceMotion ? 0 : 10 * collapsed)
-                    .opacity(1 - collapsed)
-                    .allowsHitTesting(collapsed < 0.5)
-                    .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
-                }
-                JITBadge(ready: jitReady)
-                    .blur(radius: reduceMotion ? 0 : 10 * collapsed)
-                    .opacity(1 - collapsed)
-            }
-            // The title itself, drawn here in the page: it leaves, scales and fades with
-            // the page like any other view (a tab switch, a start's flight, the page under
-            // a closing pushed view), and pins on its own scroll reading.
-            Text("Henge")
-                .font(.system(.largeTitle, design: .rounded, weight: .bold))
-                .foregroundStyle(Desk.text)
-                .lineLimit(1)
-                .fixedSize()
-                // Pinned, the title is the root's copy above the scroll edge: the handover
-                // swaps the two copies' opacity in one frame (its own `transaction`), so
-                // one title travels through the pin and the let-go both, and nothing
-                // appears early or fades. Hidden from reading while the root's copy is
-                // the title.
-                .opacity(1 - collapsed)
-                .transaction { $0.animation = nil }
-                .accessibilityHidden(collapsed > 0.5)
-                .background {
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: HomeHeaderKey.self,
-                                               value: HomeHeaderInfo(size: proxy.size))
-                    }
-                }
-                .scaleEffect(pinScale, anchor: .topLeading)
-                .offset(x: x, y: y)
-        }
-        // Pulled down past its top, the whole header scales as one piece, anchored at its
-        // bottom: the title, the version and the JIT badge grow upward together.
-        .scaleEffect(blockScale, anchor: .bottomLeading)
-        .padding(.leading, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        // Above the content under the title: once pinned, the hero and the rows scroll
-        // under it instead of over it (the same lift the shared title modifier carries).
-        .zIndex(1)
-        // Read scrolled and unscaled, outside the scale above: a reading inside the scaled
-        // header followed the scale and fed it back.
-        .background {
-            GeometryReader { geo in
-                let y = geo.frame(in: .named("page scroll")).minY
-                Color.clear.preference(key: HomeHeaderKey.self,
-                                       value: HomeHeaderInfo(y: y, width: geo.size.width))
-                    .preference(key: DeskPageTitleKey.self,
-                                value: ["macs": DeskPageTitleState(title: "Henge",
-                                                                    offset: headerPinned ? Desk.titleCollapse * Desk.titlePinFraction : 0)])
-            }
-        }
-        .onPreferenceChange(HomeHeaderKey.self) { info in
-            if info.width > 0, info.width != headerWidth {
-                headerWidth = info.width
-                // The column changed width (rotation): the title starts over at rest.
-                headerRest = nil
-                headerScroll = 0
-                if headerPinned {
-                    withAnimation(reduceMotion ? nil : DeskMotion.pin) { headerPinned = false }
-                }
-            }
-            if info.size.width > 0, info.size != headerTitleSize { headerTitleSize = info.size }
-            guard let y = info.y else { return }
-            if headerRest == nil { headerRest = y }
-            guard let base = headerRest else { return }
-            let scroll = base - y
-            headerScroll = scroll
-            let pin = scroll >= Desk.titleCollapse * Desk.titlePinFraction
-            if pin != headerPinned {
-                withAnimation(reduceMotion ? nil : DeskMotion.pin) { headerPinned = pin }
-            }
-        }
-    }
-
-    private func showCommit() {
-        commitHide?.cancel()
-        commitCopied = false
-        commitShown = true
-        commitHide = Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
-            commitShown = false
-        }
-    }
-
-    /// Copies the commit and keeps it on show, with its icon a checkmark while it says so;
-    /// the version comes back when the last swap's window runs out.
-    private func copyCommit() {
-        UIPasteboard.general.string = HengeBuild.commit
-        commitHide?.cancel()
-        commitCopied = true
-        commitHide = Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard !Task.isCancelled else { return }
-            commitCopied = false
-            commitShown = false
-        }
     }
 
     @ViewBuilder private var notices: some View {
@@ -637,7 +471,7 @@ struct HomeView: View {
         } else if let flight = flying, flight.to.id == mac.id {
             if !flight.flying { switchPicture(mac, image: flight.incomingImage, width: 44, height: PreviewBezel.height(for: 44, aspect: mac.aspect)) }
         } else {
-            switchPicture(mac, image: UIImage(contentsOfFile: MacPreview.file(for: mac).path),
+            switchPicture(mac, image: MacPreview.image(for: mac),
                           width: 44, height: PreviewBezel.height(for: 44, aspect: mac.aspect))
         }
     }
@@ -655,8 +489,8 @@ struct HomeView: View {
     /// landing mid-flight can only snap to the settled page, never freeze halfway.
     private func switchTo(_ other: VirtualMac) {
         guard let shown = mac, shown.id != other.id else { return }
-        guard !reduceMotion, let hero = heroFrames[shown.id],
-              let row = rowFrames[other.id], hero.width > 0, row.width > 0 else {
+        guard !reduceMotion, let hero = swapStore.hero[shown.id],
+              let row = swapStore.row[other.id], hero.width > 0, row.width > 0 else {
             flying = nil
             landed = false
             heroWords = nil
@@ -681,9 +515,9 @@ struct HomeView: View {
         let flight = SwitchFlight(
             from: shown, to: other,
             heroFrom: hero, heroTo: heroTo,
-            rowFrom: row, rowTo: rowFrames[shown.id] ?? row,
-            incomingImage: UIImage(contentsOfFile: MacPreview.file(for: other).path),
-            outgoingImage: UIImage(contentsOfFile: MacPreview.file(for: shown).path))
+            rowFrom: row, rowTo: swapStore.row[shown.id] ?? row,
+            incomingImage: MacPreview.image(for: other),
+            outgoingImage: MacPreview.image(for: shown))
         flying = flight
         landed = false
         heroWords = shown
@@ -704,7 +538,7 @@ struct HomeView: View {
             // and a swap across two shapes would land them a page away, only to jump when
             // the flight cleared. Set before the flight's flag flips, so the animation
             // still runs once, to these targets.
-            if let settled = rowFrames[shown.id] {
+            if let settled = swapStore.row[shown.id] {
                 flying?.rowTo = CGRect(x: settled.minX, y: settled.minY,
                                        width: 44, height: PreviewBezel.height(for: 44, aspect: shown.aspect))
             }
@@ -797,10 +631,10 @@ struct HomeView: View {
     /// over them, then cut over unseen. No fade, and never before or after that cover.
     @ViewBuilder private func hero(_ mac: VirtualMac) -> some View {
         MacHero(mac: mac, zoomingID: zoomingID,
-                jitReady: jitReady, start: { beginStart(mac) },
+                jitReady: jit.ready, start: { beginStart(mac) },
                 press: { down in press(mac, down) },
                 turnOnJIT: { jit.enable() },
-                jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
+                jitNote: jit.ready ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription),
                 pictureHidden: flying != nil,
                 words: heroWords)
             // A card per Mac, with an identity transition: the one taking the hero is
@@ -1144,7 +978,7 @@ private struct HeroPreview: View {
     }
 
     private var previewPicture: some View {
-        let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path)
+        let image = MacPreview.image(for: mac)
         // This Mac's own light, tagged to it: the hero's glow is its screen's, known before
         // anything is drawn (and before a swap's flight), not the app's last recorded glow.
         let average = DeskGlow.shared.color(for: mac)
@@ -1292,13 +1126,192 @@ private struct FactTile: View {
             Text(title).font(.system(size: 13)).foregroundStyle(Desk.dim)
             Text(value)
                 .font(.system(.title3, design: .rounded, weight: .bold))
-                .foregroundStyle(Desk.text).lineLimit(1).minimumScaleFactor(0.7)
+                .foregroundStyle(Desk.text).lineLimit(1)
                 .contentTransition(.numericText())
                 .animation(reduceMotion ? nil : DeskMotion.press, value: value)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(15)
         .deskCard()
+    }
+}
+
+/// Where each hero picture and each row's picture sit in the window, kept without
+/// invalidating anything: the preferences write land here on every scroll frame, and
+/// only the swap reads the box when it is asked for (`switchTo`). State copies re-ran
+/// the whole page for every frame of a scroll to keep themselves current; the swap
+/// needs the frames at its own moment, not the page re-rendering for every scroll to
+/// hold them. Main-thread only: written from the preference callbacks, read at the tap.
+final class SwapFrameStore {
+    var hero: [UUID: CGRect] = [:]
+    var row: [UUID: CGRect] = [:]
+}
+
+/// The Home page's header: the title, the build's version beside it (tap for the commit;
+/// tap the commit to copy it, with a copy icon beside it), and the JIT state under it.
+/// Its own view, so its own scroll reading lives here: the title pins and the header
+/// scales as the page overscrolls, and the page under it — the hero, the tiles, the
+/// rows — has no reason to redraw for a scroll frame. The title, the version and the
+/// badge scale as one piece anchored at the header's bottom, and blur out as the title
+/// pins. What it reports the root (`DeskPageTitleKey`, folded at the pin's threshold)
+/// is the pin state alone; the overscroll's growth never travels past this view.
+private struct HomeHeader: View {
+    let jitReady: Bool
+    /// How far the page has scrolled from the header's rest place: negative while the
+    /// page overscrolls down past its top, 0 at rest, positive under the tabs.
+    @State private var headerScroll: CGFloat = 0
+    @State private var headerRest: CGFloat?
+    @State private var headerWidth: CGFloat = 0
+    @State private var headerTitleSize: CGSize = .zero
+    /// Whether the page has scrolled past the pin threshold. Eased from one state to the
+    /// other — the title does not follow the scroll point by point.
+    @State private var headerPinned = false
+    /// The version swaps for the build's commit for two seconds.
+    @State private var commitShown = false
+    @State private var commitCopied = false
+    @State private var commitHide: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let collapsed: CGFloat = headerPinned ? 1 : 0
+        let scroll = headerScroll
+        let blockScale: CGFloat = scroll < 0
+            ? Desk.titleScale(pinned: false, offset: scroll) : 1
+        let pinScale: CGFloat = headerPinned ? Desk.titlePinnedScale : 1
+        // Centred as it pins, and held `titleCollapse` points above its rest place on
+        // screen while the page scrolls under it — the same pin the tab title had.
+        let x = collapsed * ((headerWidth - headerTitleSize.width * pinScale) / 2 - 8)
+        let y = headerPinned ? scroll - Desk.titleCollapse : 0
+        return ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    // The title's layout place: its width keeps the version beside it.
+                    Text("Henge")
+                        .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                        .lineLimit(1)
+                        .opacity(0)
+                        .accessibilityHidden(true)
+                    Button {
+                        if commitShown { copyCommit() } else { showCommit() }
+                    } label: {
+                        ZStack(alignment: .leading) {
+                            Text(HengeBuild.version).opacity(commitShown ? 0 : 1)
+                            HStack(spacing: 4) {
+                                Text(HengeBuild.commit)
+                                Image(systemName: commitCopied ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .accessibilityHidden(true)
+                            }
+                            .opacity(commitShown ? 1 : 0)
+                        }
+                        .font(.system(size: 15, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Desk.dim)
+                        .animation(reduceMotion ? nil : DeskMotion.glide, value: commitShown)
+                    }
+                    .buttonStyle(.plain)
+                    // As the title pins, the version and commit blur out with it, so neither
+                    // stands beside the pinned title on its own. A tap only answers while it
+                    // is still read.
+                    .blur(radius: reduceMotion ? 0 : 10 * collapsed)
+                    .opacity(1 - collapsed)
+                    .allowsHitTesting(collapsed < 0.5)
+                    .accessibilityLabel(commitShown ? "Copy the commit \(HengeBuild.commit)" : "Version \(HengeBuild.version)")
+                }
+                JITBadge(ready: jitReady)
+                    .blur(radius: reduceMotion ? 0 : 10 * collapsed)
+                    .opacity(1 - collapsed)
+            }
+            // The title itself, drawn here in the page: it leaves, scales and fades with
+            // the page like any other view (a tab switch, a start's flight, the page under
+            // a closing pushed view), and pins on its own scroll reading.
+            Text("Henge")
+                .font(.system(.largeTitle, design: .rounded, weight: .bold))
+                .foregroundStyle(Desk.text)
+                .lineLimit(1)
+                .fixedSize()
+                // Pinned, the title is the root's copy above the scroll edge: the handover
+                // swaps the two copies' opacity in one frame (its own `transaction`), so
+                // one title travels through the pin and the let-go both, and nothing
+                // appears early or fades. Hidden from reading while the root's copy is
+                // the title.
+                .opacity(1 - collapsed)
+                .transaction { $0.animation = nil }
+                .accessibilityHidden(collapsed > 0.5)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: HomeHeaderKey.self,
+                                               value: HomeHeaderInfo(size: proxy.size))
+                    }
+                }
+                .scaleEffect(pinScale, anchor: .topLeading)
+                .offset(x: x, y: y)
+        }
+        // Pulled down past its top, the whole header scales as one piece, anchored at its
+        // bottom: the title, the version and the JIT badge grow upward together.
+        .scaleEffect(blockScale, anchor: .bottomLeading)
+        .padding(.leading, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // Above the content under the title: once pinned, the hero and the rows scroll
+        // under it instead of over it (the same lift the shared title modifier carries).
+        .zIndex(1)
+        // Read scrolled and unscaled, outside the scale above: a reading inside the scaled
+        // header followed the scale and fed it back.
+        .background {
+            GeometryReader { geo in
+                let y = geo.frame(in: .named("page scroll")).minY
+                Color.clear.preference(key: HomeHeaderKey.self,
+                                       value: HomeHeaderInfo(y: y, width: geo.size.width))
+                    .preference(key: DeskPageTitleKey.self,
+                                value: ["macs": DeskPageTitleState(title: "Henge",
+                                                                    offset: headerPinned ? Desk.titleCollapse * Desk.titlePinFraction : 0)])
+            }
+        }
+        .onPreferenceChange(HomeHeaderKey.self) { info in
+            if info.width > 0, info.width != headerWidth {
+                headerWidth = info.width
+                // The column changed width (rotation): the title starts over at rest.
+                headerRest = nil
+                headerScroll = 0
+                if headerPinned {
+                    withAnimation(reduceMotion ? nil : DeskMotion.pin) { headerPinned = false }
+                }
+            }
+            if info.size.width > 0, info.size != headerTitleSize { headerTitleSize = info.size }
+            guard let y = info.y else { return }
+            if headerRest == nil { headerRest = y }
+            guard let base = headerRest else { return }
+            let scroll = base - y
+            headerScroll = scroll
+            let pin = scroll >= Desk.titleCollapse * Desk.titlePinFraction
+            if pin != headerPinned {
+                withAnimation(reduceMotion ? nil : DeskMotion.pin) { headerPinned = pin }
+            }
+        }
+    }
+
+    private func showCommit() {
+        commitHide?.cancel()
+        commitCopied = false
+        commitShown = true
+        commitHide = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            commitShown = false
+        }
+    }
+
+    /// Copies the commit and keeps it on show, with its icon a checkmark while it says so;
+    /// the version comes back when the last swap's window runs out.
+    private func copyCommit() {
+        UIPasteboard.general.string = HengeBuild.commit
+        commitHide?.cancel()
+        commitCopied = true
+        commitHide = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            commitCopied = false
+            commitShown = false
+        }
     }
 }
 

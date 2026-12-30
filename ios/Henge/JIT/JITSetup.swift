@@ -105,6 +105,10 @@ final class JITCoordinator: ObservableObject {
     /// Bumped each time the built-in helper attaches. Henge stays in the
     /// foreground for that, so nothing else tells ContentView to claim the region.
     @Published private(set) var attachGeneration = 0
+    /// Whether a debugger is attached and JIT is on (`JITBootstrap.ready`), as a published
+    /// value: the pages read this instead of each polling the flag once a second — one
+    /// watcher here, and a change publishes alone.
+    @Published private(set) var ready = false
 
     var hasPairing: Bool { pairingSource != nil }
 
@@ -124,7 +128,29 @@ final class JITCoordinator: ObservableObject {
     private init() {
         method = UserDefaults.standard.string(forKey: "henge.jitMethod")
             .flatMap(JITMethod.init(rawValue:)) ?? .automatic
+        ready = JITBootstrap.ready
         pathMonitor.start(queue: DispatchQueue(label: "com.henge.app.jit-path", qos: .utility))
+        watchReady()
+    }
+
+    /// Watches readiness while it is off: the flag lives outside this coordinator (StikDebug
+    /// and TrollStore attach from outside the app), so someone must notice it flip. Stops once
+    /// JIT is on — a debugger that is attached does not let go.
+    private func watchReady() {
+        Task {
+            while !ready, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                noteReady()
+            }
+        }
+    }
+
+    /// Publishes readiness when it has changed, and not when it has not: the paths that used
+    /// to `objectWillChange.send()` after a prewarm land here, and an unchanged flag is a no-op.
+    func noteReady() {
+        let now = JITBootstrap.ready
+        guard now != ready else { return }
+        ready = now
     }
 
     var resolvedMethod: JITMethod {

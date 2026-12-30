@@ -685,6 +685,10 @@ static int current_asid(HvCpu *cpu) {
 
 int hv_tlb_current_asid(HvCpu *cpu) { return current_asid(cpu); }
 
+uint64_t hv_space_key(HvCpu *cpu) {
+    return current_asid(cpu) >= 0 ? (cpu->ttbr0_el1 & ~1ull) : ~0ull;
+}
+
 /* ---- the (user id, page) set ---- */
 
 static uint64_t ucode_key(uint32_t cid, uint64_t va) {
@@ -911,8 +915,15 @@ void hv_ijc_switch(HvCpu *cpu) {
     uint64_t base = cpu->ttbr0_el1 & OA_MASK & ~1ull;
     if (!cpu->asid_cid[asid] || cpu->asid_base[asid] != base) {
         /* The ASID is given to another table: what the old base's walks answered is another space's
-           now, and asid_base no longer names it (hv_wc_drop_asid would not find it). */
-        if (cpu->asid_base[asid]) wc_drop_space(cpu, cpu->asid_base[asid] | (uint64_t)(unsigned)asid << 48);
+           now, and asid_base no longer names it (hv_wc_drop_asid would not find it). The old space
+           is gone: its ring segments go to the front of the eviction order. */
+        if (cpu->asid_base[asid]) {
+            /* A different base: the old space is gone, and its ring segments go to the front of the
+               eviction order. The same base (an ASIDE1 flush dropped the id): the space may still run. */
+            if (cpu->asid_base[asid] != base)
+                hv_space_retire(cpu->m, cpu->asid_base[asid] | (uint64_t)(unsigned)asid << 48);
+            wc_drop_space(cpu, cpu->asid_base[asid] | (uint64_t)(unsigned)asid << 48);
+        }
         cpu->asid_cid[asid] = fresh_cid(cpu);
         cpu->asid_base[asid] = base;
         cpu->cid_asid[cpu->asid_cid[asid]] = (uint16_t)asid;

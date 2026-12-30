@@ -6,6 +6,21 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The checked skip of the guest's post-switch flush recognises more of xnu's switch flushes
+- `HV_SWITCH_FLUSH=3`'s late-match window ran from the first 4 PCs the table had ever filled
+  (four early-boot PCs that never recur), so every later post-switch `TLBI VMALLE1` still emptied
+  the CPU's whole TLB and branch caches; and only flushes within 200 us of the `TTBR0` change were
+  left out, while under load the emulated switch path reaches further than that. The table is now
+  16 PCs, records only the kernel-half PCs (bit 55: the same bit every other kernel-half check
+  uses), and the late window runs to 500 us (`switch_flush_pc[16]` in `core/machine.h`, the match
+  and record in `core/sysreg.c`). From upstream's #274 (oliverames), whose iPhone run measured
+  `left out (late)` rising from 0 to 89-165/s in Speedometer 3.0 and whole branch-cache drops/s
+  falling to user 15 / kernel 2.
+- Mode 3 is the default now (`core/machine.c`, the app's Engine settings), not 2. The knob is
+  runtime-only (`knob_affects_cache` does not list it, and `tests/test_jit.c` keeps the saved
+  cache across a toggle), so the default's change refuses nothing; a boot that wants the old
+  behaviour checks one flush in 128 again with `HV_SWITCH_FLUSH=2`, and skips unchecked with 1.
+
 ### The async page pass places under the translation lock, so a segment taken back cannot be refilled under it
 - The 2026-12-30 field log on `0711cef` (build `0.3.5 (101) 0711cefcaa5d`, iPad16,3 iPadOS 27.3,
   macOS 15 guest Mac14,2, 4 CPUs, 2048 MB RAM, 1024 MB JIT region, `HV_PIN_MB=512`,

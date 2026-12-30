@@ -111,8 +111,8 @@ enum EngineTuning {
                  detail: "A code change drops only the written page's branch-cache targets, not every CPU's cache.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SWITCH_FLUSH", title: "Skip the flush after a process switch",
-                 detail: "xnu sends a local TLBI VMALLE1 after nearly every process switch; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. The skip is checked: one flush in 128 is verified against the page tables first, and the flush is done when any entry it kept is out of date.",
-                 on: "2", off: "0", defaultOn: true),
+                 detail: "xnu sends a local TLBI VMALLE1 after nearly every process switch; this leaves it out, so the process's TLB entries, cached walks and branch-cache targets survive the switch. The skip is checked: one flush in 128 is verified against the page tables first, and the flush is done when any entry it kept is out of date. Flushes up to 500 us after the switch are also left out when they are at a kernel PC already seen right after a switch.",
+                 on: "3", off: "0", defaultOn: true),
             Knob(name: "HV_TLBI_DEFER", title: "Wait for remote TLBIs at the barrier",
                  detail: "A broadcast TLBI is acknowledged by the other CPUs at the DSB after it, as the architecture specifies, instead of at the TLBI instruction: a run of TLBIs waits once and the round trip overlaps the instructions in between. A DSB with nothing pending is a single inline test.",
                  on: "1", off: "0", defaultOn: true),
@@ -127,7 +127,7 @@ enum EngineTuning {
                  detail: "Leaves the chains whose site is in the segment being dropped.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_EVICT_INC", title: "Read the eviction's own incoming list",
-                 detail: "Each code-cache segment keeps the list of exits other segments chained into it, filled as the chains are made, so taking the segment back reads that list instead of walking every exit slot's tag byte. The walk of every slot was about 5.6 ms of every eviction's stop on a macOS 15 guest, most of it classifying the segment's own exits one random read at a time; the list answers with the few real incoming ones.",
+                 detail: "Each code-cache segment keeps the list of exits other segments chained into it, filled as the chains are made, so taking the segment back reads that list instead of walking every exit slot's tag byte, and answers with the few real incoming exits.",
                  on: "1", off: "0", defaultOn: true),
             Knob(name: "HV_SMC_FINE", title: "Keep code on a page whose data changed",
                  detail: "Drops a page only when the write landed on instructions, or after 2048 such writes.",
@@ -282,13 +282,10 @@ enum EngineTuning {
     }
 
     static let defaults: [String: String] = [
-        // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
-        // halves the CPU left for apps for animation few will notice.
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
-        // An iPad measured 11% more frames with grouped accesses (one TLB check for several on one register, issue #164).
-        "HV_GROUPS": "1",
+        "HV_GROUPS": "1",      // one TLB check for several accesses on one register
         "HV_STATS": "0",       // seconds between engine stats lines in the log; 0 = off (a diagnostic: turn it on for a run that has to be read)
         "HV_STATS_HASH": "0",  // 1 also walks the full translated-block table on the guest CPU thread
         "HV_SCROLL_TRACE": "0", // 1 records displayed frame gaps and kernel scan time during hardware scrolling

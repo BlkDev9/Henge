@@ -16,6 +16,7 @@
 		17CBD3E5562F89E2A8A6BB1A /* InstallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 008C2380D50D9C5C29D2A4A5 /* InstallView.swift */; };
 		1B13E3EEF24ECAE7B579409F /* Sharing.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0573A97D3E9B88296B09324 /* Sharing.swift */; };
 		22A9DE644134DE171A48F869 /* ScrollWheel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0824C7894FFD7D70B69158B /* ScrollWheel.swift */; };
+		2B4D6F8A0C2E4A6B8D0F2A4C /* GuestPassword.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D5F7A9B1C3E5F7A9B2D4F6A /* GuestPassword.swift */; };
 		29BA7B3AC31B71C59AEF9DAC /* JITBootstrap.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3D67F933BB5D5FB0DB0CB20 /* JITBootstrap.swift */; };
 		2CA7A96DBAC105826EFCB21F /* ScrollFingers.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5CEF61A7911FF8A1A9E3AF4 /* ScrollFingers.swift */; };
 		2DCE4035F2161FCC37C61BD1 /* TouchBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 96DB4CFD4CC68EC4F360C568 /* TouchBar.swift */; };
@@ -23,6 +24,7 @@
 		3ACD44AC52795327E5FB801B /* StoppedMacView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */; };
 		3E8FCB32258B673AA3EE0497 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CF3B5232759C987D49B9BDA /* Theme.swift */; };
 		42254A9D53DA130FCB9E8124 /* MacPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F62B76FC1B3CE792C45AFC28 /* MacPresentation.swift */; };
+		4A9E2B7C1D3F5E7A9B1C3D5F /* SoftwareIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C0F7A1E9B3D4E6F8A2C0D1E /* SoftwareIdentity.swift */; };
 		425D08F40794511D66D0B985 /* HardwareShortcutMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15481475DE8B38DA08573C6D /* HardwareShortcutMapper.swift */; };
 		4622DB1660A30302D7E9D209 /* LegacyExternalDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21A03D1AB3231060AC5DBB17 /* LegacyExternalDisplay.swift */; };
 		4BB8ADAB8EFB7213BEC61CF2 /* henge-brk.S in Sources */ = {isa = PBXBuildFile; fileRef = 541800E1DD1F41CCBAFB6B7F /* henge-brk.S */; };
@@ -127,6 +129,8 @@
 		5CE24771D31A949AC21DA76F /* LICENSE-idevice-MIT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "LICENSE-idevice-MIT.txt"; sourceTree = "<group>"; };
 		6347741B04C5FA876E4EB674 /* PhysicalMouseButtons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhysicalMouseButtons.swift; sourceTree = "<group>"; };
 		69CA2EA2FD7E00A0A82B45C0 /* tcg-apple-jit.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "tcg-apple-jit.h"; sourceTree = "<group>"; };
+		3D5F7A9B1C3E5F7A9B2D4F6A /* GuestPassword.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GuestPassword.swift; sourceTree = "<group>"; };
+		5C0F7A1E9B3D4E6F8A2C0D1E /* SoftwareIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftwareIdentity.swift; sourceTree = "<group>"; };
 		6CF3B5232759C987D49B9BDA /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		6DFB7FBB3622E84F6E9ED4CF /* MacSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSettingsView.swift; sourceTree = "<group>"; };
 		6EAF65CF40D244D8DF7EDA2B /* HengeBridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = HengeBridge.h; sourceTree = "<group>"; };
@@ -228,6 +232,7 @@
 				C5632235531971344255CB99 /* ExternalDisplaySceneDelegate.swift */,
 				7CBA4B4D12094C4B3FA6FD68 /* ExternalMacDisplay.swift */,
 				A9A508E5E9A31C7E5B23143A /* ExternalScreenPlan.swift */,
+				3D5F7A9B1C3E5F7A9B2D4F6A /* GuestPassword.swift */,
 				B3F88256533CBDE81610A80C /* Hardware.swift */,
 				15481475DE8B38DA08573C6D /* HardwareShortcutMapper.swift */,
 				320E8A0FB62061DF0B055BA6 /* HengeApp.swift */,
@@ -253,6 +258,7 @@
 				59FABB10F5A85F8A36A49CDD /* SessionView.swift */,
 				FD58820C6C3DD406745C7C01 /* SettingsView.swift */,
 				B0573A97D3E9B88296B09324 /* Sharing.swift */,
+				5C0F7A1E9B3D4E6F8A2C0D1E /* SoftwareIdentity.swift */,
 				7C6DBCD964DFF71DDC7E0018 /* StoppedMacView.swift */,
 				6CF3B5232759C987D49B9BDA /* Theme.swift */,
 				96DB4CFD4CC68EC4F360C568 /* TouchBar.swift */,
@@ -502,6 +508,7 @@
 				7C482EB728B220DF590132D3 /* ExternalDisplaySceneDelegate.swift in Sources */,
 				7EAC6F69F319BECFEA50EDB3 /* ExternalMacDisplay.swift in Sources */,
 				84F2C2B0C67F68E1D82C7B73 /* ExternalScreenPlan.swift in Sources */,
+				2B4D6F8A0C2E4A6B8D0F2A4C /* GuestPassword.swift in Sources */,
 				FFF372C4DAEEF3C901E3A0F6 /* Hardware.swift in Sources */,
 				425D08F40794511D66D0B985 /* HardwareShortcutMapper.swift in Sources */,
 				D9C1A0C9B110496E994EB9D3 /* HengeApp.swift in Sources */,
@@ -533,6 +540,7 @@
 				4F4CCC66A48E4AEF4245BE79 /* SessionView.swift in Sources */,
 				FEC983E5FAC2BC03A0F4A798 /* SettingsView.swift in Sources */,
 				1B13E3EEF24ECAE7B579409F /* Sharing.swift in Sources */,
+				4A9E2B7C1D3F5E7A9B1C3D5F /* SoftwareIdentity.swift in Sources */,
 				3ACD44AC52795327E5FB801B /* StoppedMacView.swift in Sources */,
 				3E8FCB32258B673AA3EE0497 /* Theme.swift in Sources */,
 				2DCE4035F2161FCC37C61BD1 /* TouchBar.swift in Sources */,

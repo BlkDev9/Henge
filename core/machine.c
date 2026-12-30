@@ -88,8 +88,10 @@ static void knobs_init(void) {
        second, so doing it each time is what the boot cannot survive. What is wrong with a whole-TLB flush at that
        rate is the next thing to find (HV_TLB_FLUSH_ALL=1 clears all four tables instead of the entries logged as
        filled since the last flush, and is the first test: an entry installed without being logged would then be
-       the one that never goes). 1: skip unchecked; 3: also the 20-200 us ones at a switch PC. */
-    hv_knob[HV_K_SWITCHFLUSH] = getenv("HV_SWITCH_FLUSH") ? atoi(getenv("HV_SWITCH_FLUSH")) : 2;
+       the one that never goes). 1: skip unchecked. 3 (the default since the switch_flush_pc table grew
+       to 16 kernel-half PCs and its window to 500 us): also leaves out the ones 20-500 us after the
+       switch when they are at a switch PC, which is most of what a loaded boot issues. */
+    hv_knob[HV_K_SWITCHFLUSH] = getenv("HV_SWITCH_FLUSH") ? atoi(getenv("HV_SWITCH_FLUSH")) : 3;
     if (!getenv("HV_IJC_PAGES")) hv_knob[HV_K_IJCPAGES] = 1;
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
@@ -1417,7 +1419,8 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
             (unsigned long long)tc->gate_spilled, (unsigned long long)tc->gate_dropped,
             (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
     /* The placed-code image beside it (HV_JIT_IMAGE, core/jit_image.c): what this boot placed, at
-       the offsets it placed it, for the next boot to put back at the stop the anchor asks for. */
+       the offsets it placed it, for the next boot to put back at the stop the anchor asks for.
+       Saved by the save caller after the cache dump, and before any teardown in hv_machine_free. */
     if (hv_knob[HV_K_IMAGE]) {
         size_t plen = strlen(path);
         char *ipath = malloc(plen + 5);
@@ -1434,6 +1437,12 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
 
 void hv_machine_free(HvMachine *m) {
     page_async_stop(m); /* before anything the worker touches is freed: the JIT region, RAM, the cache */
+    /* The persistent translation cache and the placed-code image (HV_JIT_IMAGE) are read out of the
+       JIT region, the block table and the translation cache; write them before any of those is
+       torn down. Saving after hv_jit_region_close left hv_jit_image_save with a zeroed region
+       (no base, no capacity) and every shutdown logged "jit image: not written", so no boot ever
+       had an image to restore. The cache's own free stays at the end, after the write. */
+    hv_machine_trans_cache_save(m, m->trans_cache_path);
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
@@ -1495,11 +1504,8 @@ void hv_machine_free(HvMachine *m) {
         pthread_mutex_destroy(&m->stw_mu);
         pthread_cond_destroy(&m->stw_cv);
     }
-    /* Persistent translation cache: what this boot kept goes before tearing down, to the path
-       this boot was given (kept from init: the environment may have moved under it). A cache that
-       was not recording (no dump path when it started) writes nothing: an empty file would only
-       make the next boot read one. */
-    hv_machine_trans_cache_save(m, m->trans_cache_path);
+    /* Persistent translation cache: already written above, while the JIT region and the block
+       table the placed-code image reads were still there. */
     free(m->trans_cache_path);
     m->trans_cache_path = NULL;
     hv_trans_cache_free(&m->trans_cache);

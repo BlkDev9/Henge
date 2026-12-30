@@ -137,6 +137,7 @@ void hv_flush_blocks(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead); /* slots restart from 0 */
     for (int s = 0; s < HV_JIT_SEG_SLOTS; s++) m->slot_inc[s].len = 0; /* the incoming lists restart with the tags */
     memset(m->slot_inc_failed, 0, sizeof m->slot_inc_failed);
+    memset(m->seg_space, 0, sizeof m->seg_space);
     hv_jit_reset(&m->jit);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
     hv_jit_ring(&m->jit, hv_knob[HV_K_JITSEGS] ? (uint32_t)hv_knob[HV_K_JITSEGS] : hv_jit_default_segs(&m->jit)); /* after the limit: segments of what is used */
@@ -227,6 +228,7 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     /* The oldest segment; the ring keeps the writer out of it until this eviction is done. */
     uint32_t seg = hv_jit_evict_next(&m->jit);
     m->evict_seg = seg;
+    __atomic_store_n(&m->seg_space[seg], 0, __ATOMIC_RELAXED); /* refilled from here: its owner is noted anew */
     m->stats.evictions++;
     m->evict_sweep = (uint8_t)sweep_wanted();
     reset_retrans();
@@ -1261,6 +1263,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b = hv_alloc_block_in_seg(m, seg);
     *b = nb;
     m->block_cold[b - m->blocks] = hv_translate_placed_cold(); /* the placed-code image reads it (core/jit_image.c) */
+    hv_seg_space_note(m, b->code, (nb.flags & HV_BLOCK_EL1) ? ~0ull : hv_space_key(cpu));
     m->stats.translations++;
     if (m->stats_interval) m->stats.translated_words += m->jit.used - used0;
     m->nblocks++;
@@ -2315,12 +2318,12 @@ static void chain(HvMachine *m, uint32_t *slot, HvBlock *b) {
        holds a B (hv_site_is_branch): a slot whose site no longer names one is not this exit's any more, and a write
        there would land in the middle of another block. It is left to its stub, as an exit that could not reach is. */
     site = hv_slot_dec(m, m->slot_site[idx]);
-    /* A pinned block's exit (the kernel, the shared cache) must not get a direct B into ring code: the ring
-       segment taken back would leave the pinned B pointing into overwritten code. The slot still names the
-       target (the stub follows it, and a ring eviction clears it through the slot's tag as usual). */
-    int site_pinned = site && hv_jit_seg_of(m, site) == HV_JIT_PIN_SEG;
-    int target_pinned = hv_jit_seg_of(m, b->code) == HV_JIT_PIN_SEG;
-    int may_patch = !site_pinned || target_pinned;
+    /* A direct B is written only where the target cannot outlive the site: the pinned tier is never
+       taken back, and a site and a target in the same JIT segment go when the segment goes. Any
+       other chain is data only (the slot, which the exit's stub follows), so an eviction clears
+       the slot through its tag and never rewrites a branch in another segment. */
+    int target_pinned = tseg == HV_JIT_PIN_SEG;
+    int may_patch = site && (target_pinned || hv_jit_seg_of(m, site) == tseg);
     int64_t off = site ? b->code - site : 0;
     if (!hv_site_is_branch(site)) {
         /* The site names no B: the word belongs to another block than this exit's, so the write is skipped. The first

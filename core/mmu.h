@@ -55,6 +55,9 @@ void hv_wc_drop_asid(HvCpu *cpu, int asid);
 void hv_wc_check_set(int on);
 /* The ASID of the address space this CPU runs (the TTBR0 value's), -1 when none names it. */
 int hv_tlb_current_asid(HvCpu *cpu);
+/* The address space this CPU translates for: its TTBR0 value (table base and ASID), or ~0 when the
+   guest puts the ASID in TTBR1 (TCR.A1) and switches cannot be told apart. */
+uint64_t hv_space_key(HvCpu *cpu);
 /* The guest's panic dump: the walk cache's armed state and last inserts (HV_WC). */
 struct HvMachine;
 void hv_wc_dump(struct HvMachine *m);

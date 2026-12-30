@@ -615,6 +615,34 @@ static int test_evict_uses(void) {
     return bad;
 }
 
+/* A segment that held one address space's code is put at the front of the eviction order when the
+   guest hands that ASID to another table; one holding a kernel block or two spaces' code is not. */
+static int test_space_retire(void) {
+    static HvMachine m;
+    if (hv_machine_init(&m, 4u << 20)) return 1;
+    hv_jit_ring(&m.jit, 4);
+    size_t seg = m.jit.seg_words;
+    uint64_t sp_a = 0x100000000ull | 3ull << 48, sp_b = 0x200000000ull | 4ull << 48;
+    int bad = !seg || m.jit.nseg != 4;
+    if (!bad) {
+        for (uint32_t k = 0; k < 4; k++) m.jit.seg_used[k] = 10;
+        hv_seg_space_note(&m, m.jit.base + seg + 4, sp_a);          /* segment 1: one space */
+        hv_seg_space_note(&m, m.jit.base + seg + 68, sp_a);         /* the same space again: still its own */
+        hv_seg_space_note(&m, m.jit.base + 2 * seg + 8, sp_b);
+        hv_seg_space_note(&m, m.jit.base + 2 * seg + 16, sp_a);     /* segment 2: two spaces */
+        hv_seg_space_note(&m, m.jit.base + 3 * seg + 8, ~0ull);     /* segment 3: a kernel block */
+        bad |= m.seg_space[1] != sp_a || m.seg_space[2] != ~0ull || m.seg_space[3] != ~0ull;
+        hv_space_retire(&m, sp_a);
+        bad |= m.jit.seg_used[1] != 0 || m.seg_space[1] != 0;       /* retired to the front */
+        bad |= m.jit.seg_used[2] != 10 || m.jit.seg_used[3] != 10;  /* mixed and kernel untouched */
+        bad |= hv_jit_evict_next(&m.jit) != 1;                      /* ... and taken back first */
+        hv_jit_reset(&m.jit);
+    }
+    hv_machine_free(&m);
+    printf("a dropped address space's segment is taken back first: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* Spare slots ahead of the writer are not kept code: the LRU scan must not move a live segment into one of them
    (or pick the segment being filled), or the writer refills it without another eviction. */
 static int test_evict_skips_spares(void) {
@@ -1471,6 +1499,7 @@ int main(void) {
         failed += bad_rounds;
     }
     failed += test_pinned_tier();
+    failed += test_space_retire();
     failed += test_unit_page();
     failed += test_unit_stale_publish();
     failed += test_worker_place_lock();

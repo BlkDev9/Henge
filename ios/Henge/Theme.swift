@@ -93,16 +93,15 @@ enum Desk {
     /// point by point.
     static let titlePinFraction: CGFloat = 0.5
     /// The scroll offset a tab page reports for its title, folded so the root only hears of
-    /// a change when it matters: a negative offset (the page overscrolling, where the title
-    /// grows with the pull) passes through as it is; a positive offset past the pin
-    /// threshold folds to the threshold itself, and one under it to zero. The root
-    /// re-evaluates its body on every report — with the raw offset, every scroll frame on
-    /// Home re-ran the root's body and Home's own, and the page lagged, while a pushed
-    /// page's title (`DeskSubtitle`) keeps its scroll in its own state and re-runs only
-    /// itself.
+    /// a change when it matters: past the pin threshold folds to the threshold itself, and
+    /// everything else — a page overscrolling down past its top included — to zero. The
+    /// overscroll's own growth is driven where the title is drawn (the Home page's header,
+    /// `DeskSubtitle` on the others), reading its scroll itself, so the root is never told
+    /// of a scroll frame: every frame of a pull used to re-run the root's body and the
+    /// page's own with it, and the page lagged at the pull's speed.
     static func reportedTitleOffset(_ offset: CGFloat) -> CGFloat {
         let threshold = titleCollapse * titlePinFraction
-        return offset < 0 ? offset : (offset >= threshold ? threshold : 0)
+        return offset >= threshold ? threshold : 0
     }
     /// How far a pushed page's or the Details sheet's title travels to its pinned place: the
     /// same 30 points on iPad (10 points under the pill, as a tab page's title pins); 8 points
@@ -193,7 +192,7 @@ final class DeskGlow: ObservableObject {
     func color(for mac: VirtualMac) -> Color {
         let stamp = MacPreview.stamp(for: mac)
         if let hit = tagged[mac.id], hit.stamp == stamp { return hit.color }
-        guard let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path),
+        guard let image = MacPreview.image(for: mac),
               let cg = image.cgImage, let measured = MacPreview.average(colorIn: cg) else { return self.color }
         tagged[mac.id] = (stamp, measured)
         return measured
@@ -220,7 +219,7 @@ final class DeskGlow: ObservableObject {
     /// into it after the hero loads.
     static func measure(_ mac: VirtualMac?) {
         guard let mac,
-              let image = UIImage(contentsOfFile: MacPreview.file(for: mac).path),
+              let image = MacPreview.image(for: mac),
               let cg = image.cgImage,
               let measured = MacPreview.average(colorIn: cg) else { return }
         shared.set(measured)
@@ -1753,11 +1752,45 @@ enum MacPreview {
 
     static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("preview.jpg") }
 
+    /// Each Mac's decoded picture, kept: the hero, the row thumbnails, both flights and the
+    /// glow read the same UIImage instead of re-reading the 1280-px JPEG off disk on the main
+    /// thread for every render. Keyed on the picture's stamp, so a frame a session saved takes
+    /// the old one's place. Main-thread only: every reader draws with it.
+    private static var images: [UUID: (stamp: TimeInterval, image: UIImage?)] = [:]
+    /// Each Mac's picture stamp as last seen: one `attributesOfItem` per Mac per picture
+    /// generation instead of one per render. `noteSaved` keeps it current on the writes below.
+    private static var stamps: [UUID: TimeInterval] = [:]
+
+    /// The Mac's saved picture, decoded once and shared. A stale stamp decodes again, so a
+    /// frame a session saved is drawn the next time it is asked for.
+    static func image(for mac: VirtualMac) -> UIImage? {
+        let stamp = stamp(for: mac)
+        if let hit = images[mac.id], hit.stamp == stamp { return hit.image }
+        let image = UIImage(contentsOfFile: file(for: mac).path)
+        images[mac.id] = (stamp, image)
+        return image
+    }
+
     /// When the preview picture was last written: a session saving a new frame stamps the
-    /// file, which is what per-Mac glow tags are keyed on.
+    /// file, which is what per-Mac glow tags are keyed on. The stamp is kept after it is
+    /// first read, and `noteSaved` refreshes it on a write, so a render asks the disk nothing.
     static func stamp(for mac: VirtualMac) -> TimeInterval {
+        if let known = stamps[mac.id] { return known }
+        let stamp = fileStamp(for: mac)
+        stamps[mac.id] = stamp
+        return stamp
+    }
+
+    private static func fileStamp(for mac: VirtualMac) -> TimeInterval {
         let attributes = try? FileManager.default.attributesOfItem(atPath: file(for: mac).path)
         return (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    }
+
+    /// A picture was rewritten (a session saved a new frame): its stamp read once more, and
+    /// the decoded picture dropped, so the next ask hands out the new frame.
+    static func noteSaved(_ mac: VirtualMac) {
+        stamps[mac.id] = fileStamp(for: mac)
+        images.removeValue(forKey: mac.id)
     }
 
     static func capture(width: Int, height: Int) -> CGImage? {
@@ -1794,13 +1827,19 @@ enum MacPreview {
     static func save(for mac: VirtualMac, aspect: CGFloat? = nil) {
         let shape = aspect ?? mac.aspect
         let url = file(for: mac), width = previewWidth, height = max(1, Int(CGFloat(previewWidth) / shape))
-        Task.detached(priority: .utility) { write(to: url, width: width, height: height) }
+        Task.detached(priority: .utility) {
+            write(to: url, width: width, height: height)
+            // The new frame's stamp is read once here, so the caches hand it out without
+            // a render ever asking the disk.
+            Task { @MainActor in MacPreview.noteSaved(mac) }
+        }
     }
 
     /// Before the machine stops, while there is still a screen to read.
     static func saveNow(for mac: VirtualMac, aspect: CGFloat? = nil) {
         let shape = aspect ?? mac.aspect
         write(to: file(for: mac), width: previewWidth, height: max(1, Int(CGFloat(previewWidth) / shape)))
+        noteSaved(mac)
     }
 
     private static func write(to url: URL, width: Int, height: Int) {

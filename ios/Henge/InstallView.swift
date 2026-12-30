@@ -11,7 +11,6 @@ struct InstallView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var installer = Installer.shared
     @ObservedObject private var jit = JITCoordinator.shared
-    @State private var jitReady = JITBootstrap.ready
     @StateObject private var display = DisplayRouter()
     @State private var release = MacOSRelease.all.first(where: Installer.haveImage) ?? MacOSRelease.recommended
     @State private var name = "Mac"
@@ -103,12 +102,6 @@ struct InstallView: View {
                 // Apple's newest version, listed without anyone asking for it: the catalog
                 // names only the newest it publishes, and a failure leaves the list as it is.
                 .task { latestRelease = await MacOSRelease.newest() }
-                .task {
-                    while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
-                        jitReady = JITBootstrap.ready
-                        try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    }
-                }
                 .fileImporter(isPresented: $importingIPSW, allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]) { result in
                     guard case let .success(url) = result else { return }
                     // The copy is made and checked off the main actor: an image is 12-25 GB, and a
@@ -275,15 +268,15 @@ struct InstallView: View {
         Button(Installer.haveImage(release) ? "Install" : "Download and Install") {
             installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: chosenRAMGB * 1024, cpus: cpus, keepImage: !deleteAfter, diskGiB: diskGiB)
         }
-        .buttonStyle(DeskButtonStyle(enabled: jitReady && !Device.chipTooOld))
-        .disabled(!jitReady || Device.chipTooOld)
+        .buttonStyle(DeskButtonStyle(enabled: jit.ready && !Device.chipTooOld))
+        .disabled(!jit.ready || Device.chipTooOld)
         .padding(.top, 20)
         Text(startHint)
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
             .multilineTextAlignment(.center)
             .padding(.top, 10)
-        if !jitReady && !Device.chipTooOld {
+        if !jit.ready && !Device.chipTooOld {
             // Before any Mac exists, this is the only place to ask for JIT (#23).
             Button("Turn On JIT") { jit.enable() }
                 .buttonStyle(DeskButtonStyle())
@@ -339,7 +332,7 @@ struct InstallView: View {
     /// (MacSettingsView.swift:131); the arms and their order are unchanged.
     private var startHint: String {
         if Device.chipTooOld { return Device.chipTooOldText }
-        if jitReady {
+        if jit.ready {
             let free = ByteText.floored(Installer.spaceNeeded(release))
             return "Keep Henge open and the \(Device.name) plugged in. Needs about \(free) free."
         }

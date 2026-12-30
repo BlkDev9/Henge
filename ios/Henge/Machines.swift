@@ -245,6 +245,21 @@ final class Machines: ObservableObject {
     @Published private(set) var all: [VirtualMac] = []
     @Published private(set) var importing: String?
     @Published var lastError: String?
+    /// Each Mac's disk usage as last measured. `VirtualMac.bytesUsed` stats the disk image,
+    /// and the pages read the figure while rendering — the Home page's Disk tile would run
+    /// that stat on every render of the page. Refreshed when the list changes and when the
+    /// app returns to the foreground (`collectImports`); a Mac measured before is answered
+    /// from here, one measured never from the disk directly.
+    @Published private(set) var diskUsage: [UUID: Int64] = [:]
+
+    func bytesUsed(for mac: VirtualMac) -> Int64 { diskUsage[mac.id] ?? mac.bytesUsed }
+
+    private func measureDiskUsage() {
+        var usage: [UUID: Int64] = [:]
+        for mac in all { usage[mac.id] = mac.bytesUsed }
+        guard usage != diskUsage else { return }
+        diskUsage = usage
+    }
 
     /// The files an exported machine folder holds; its disk is disk.img, or disk.img.hvsparse (tools/export_ios.sh packs it).
     static let required = ["AVPBooter.vmapple2.bin", "auxiliary.bin", "machine.json"]
@@ -340,6 +355,7 @@ final class Machines: ObservableObject {
         for folder in items where Self.hasDisk(folder) && Self.required.allSatisfy({ FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }) {
             await adopt(folder, move: true)
         }
+        measureDiskUsage()
     }
 
     /// A folder chosen in the Files picker: copied (it may be on another volume).
@@ -402,6 +418,7 @@ final class Machines: ObservableObject {
             mac.diskBytes = (try? fm.attributesOfItem(atPath: mac.disk.path)[.size] as? Int64) ?? 0
             all.append(mac)
             save()
+            measureDiskUsage()
             HengeLog.log("machines", "imported \(mac.name) (ECID \(mac.ecid), \(mac.diskBytes >> 30) GB disk)")
         } catch {
             lastError = error.localizedDescription
@@ -547,6 +564,7 @@ final class Machines: ObservableObject {
         all.removeAll { $0.id == mac.id }
         all.append(mac)
         save()
+        measureDiskUsage()
     }
 
     func update(_ mac: VirtualMac) {
@@ -564,6 +582,7 @@ final class Machines: ObservableObject {
         try? FileManager.default.removeItem(at: caches.appendingPathComponent(id.uuidString + ".cache.spill"))
         all.removeAll { $0.id == id }
         save()
+        measureDiskUsage()
     }
 
     private var listURL: URL { Self.root.appendingPathComponent("machines.json") }
@@ -589,6 +608,7 @@ final class Machines: ObservableObject {
             return
         }
         all = list.filter { FileManager.default.fileExists(atPath: $0.disk.path) }
+        measureDiskUsage()
     }
 
     private func save() {
