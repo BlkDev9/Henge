@@ -132,9 +132,14 @@ typedef struct {
     Ool ool[MAX_OOL];
     uint32_t nool;
     HvTransCacheSite site[MAX_OOL]; /* chainable exits: their slot, the B chaining patches, its stub, where to; the hot part's conditional branch to it if chaining may patch that too */
+    uint32_t site_tseg[MAX_OOL];   /* the segment an early chain patched into, and its epoch then: an */
+    uint32_t site_tepoch[MAX_OOL]; /* eviction of that segment before the commit must undo the patch */
+    uint8_t site_tvalid[MAX_OOL];
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
     uint32_t place_seg;
+    uint32_t place_gen;        /* the full-flush generation the last placement was made in */
+    uint32_t place_epoch;      /* the ring segment's epoch then (0: pinned tier or no ring) */
     uint32_t place_cold_off; /* the last placement's cold part, as a JIT word offset (~0: flat, none) */
     uint32_t pool_at;    /* where the literal pool is, in the cold part */
     uint32_t flags;
@@ -171,18 +176,37 @@ typedef struct {
 
 static __thread Emit E; /* each CPU translates on its own thread, outside the translation lock */
 
+/* Whether code placed by the last placement can no longer be published where it is: a full flush
+   has reset the region since (the generation moved), or the ring segment it went into has been
+   taken back (its epoch moved at the eviction's start and again at a reset) or is being taken
+   back now. The async page pass places outside the translation lock; an eviction or full flush
+   can begin and even finish before its publish, and a block published into a segment the writer
+   is refilling points into another block's middle (the 2026-12-30 field log's crash). */
+static int placed_stale(HvMachine *m, uint32_t seg, uint32_t gen, uint32_t epoch) {
+    if (gen != (uint32_t)__atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)) return 1;
+    if (seg == HV_JIT_PIN_SEG || !m->jit.seg_words) return 0;
+    if (seg >= HV_JIT_MAX_SEGS) return 1;
+    if (epoch != m->jit.seg_epoch[seg]) return 1;
+    if (m->evict_state && seg == m->evict_seg) return 1;
+    return 0;
+}
+
 /* HV_UNIT: the page unit being translated on this thread (its 512-byte block-start map, or NULL), and the
    links its blocks' placements made, patched once every block of the unit has been placed (hv_translate_unit_links). */
 static __thread const uint8_t *unit_map_tls;
 #define UNIT_MAX_LINKS 4096u
-static __thread struct { uint32_t *word; uint64_t target; } unit_links[UNIT_MAX_LINKS];
+static __thread struct { uint32_t *word; uint64_t target; uint32_t seg, gen, epoch; } unit_links[UNIT_MAX_LINKS];
 static __thread uint32_t n_unit_links;
 
 void hv_translate_unit_context(const uint8_t *map) { unit_map_tls = map; }
 static uint32_t hv_translate_unit_links(void) { return n_unit_links; }
-static void hv_translate_unit_link_get(uint32_t i, uint32_t **word, uint64_t *target) {
-    if (i < n_unit_links) { *word = unit_links[i].word; *target = unit_links[i].target; }
-    else { *word = NULL; *target = 0; }
+static int hv_translate_unit_link_get(HvMachine *m, uint32_t i, uint32_t **word, uint64_t *target) {
+    if (i >= n_unit_links) { *word = NULL; *target = 0; return 0; }
+    __typeof__(unit_links[0]) *l = &unit_links[i];
+    if (placed_stale(m, l->seg, l->gen, l->epoch)) { *word = NULL; *target = 0; return 0; }
+    *word = l->word;
+    *target = l->target;
+    return 1;
 }
 static void hv_translate_unit_links_clear(void) { n_unit_links = 0; }
 
@@ -3532,12 +3556,17 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold, *tramp = NULL;
     int pin = hv_translate_block_pins(m, b->va, b->flags) && !(b->maker & HV_MAKER_NOGROUP);
+    /* The generation and segment epoch this placement goes into, taken before the chunk is chosen:
+       a publish later checks them to know whether an eviction or flush has taken the code away. */
+    uint32_t place_gen = (uint32_t)__atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
     if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, pin) != 0) {
         if (!pin || chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold, &tramp, 0) != 0) return -1;
         pin = 0;
     }
     e->place_pinned = pin;
     e->place_seg = pin ? HV_JIT_PIN_SEG : (m->jit.seg_words ? chunk.seg : 0u);
+    e->place_gen = place_gen;
+    e->place_epoch = (!pin && m->jit.seg_words) ? chunk.epoch : 0u;
     e->place_cold_off = e->flat ? ~0u : (uint32_t)((size_t)(cold - m->jit.base));
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
@@ -3598,6 +3627,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
        runs instructions the page no longer holds or is put back by lookup() under a new generation, and the B then
        leads into the middle of a block. The same condition is what makes the exits below listable. */
     int page_current = b->ram && __atomic_load_n(&b->ram->page_gen[hv_block_pg(b)], __ATOMIC_SEQ_CST) == b->gen;
+    memset(e->site_tvalid, 0, e->nsite);
     for (uint32_t k = 0; k < e->nsite && !m->trace && page_current; k++) { /* tracing logs every block entry */
         if (e->site[k].slot == HV_TC_SITE_UNIT) continue; /* a unit link: patched by the unit's linker */
         uint32_t slot = e->site[k].slot;
@@ -3623,6 +3653,11 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
            on its way to the ring's refill, so the exit keeps its stub. The commit re-checks this
            under the translation lock and undoes a patch that was made before the eviction began. */
         if (hv_evict_chain_refused(m, hv_jit_seg_of(m, code))) continue;
+        uint32_t tseg = hv_jit_seg_of(m, code);
+        e->site_tseg[k] = tseg;
+        e->site_tepoch[k] = (tseg != HV_JIT_PIN_SEG && m->jit.seg_words && tseg < HV_JIT_MAX_SEGS)
+                                 ? m->jit.seg_epoch[tseg] : 0u;
+        e->site_tvalid[k] = 1;
         m->slots[slot] = hv_slot_enc(m, code);
         uint32_t at = e->site[k].at;
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
@@ -3666,6 +3701,9 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             if (unit_map_tls && n_unit_links < UNIT_MAX_LINKS) {
                 unit_links[n_unit_links].word = (e->site[k].cold ? cold : dst) + e->site[k].at;
                 unit_links[n_unit_links].target = e->site[k].target;
+                unit_links[n_unit_links].seg = e->place_seg;
+                unit_links[n_unit_links].gen = e->place_gen;
+                unit_links[n_unit_links].epoch = e->place_epoch;
                 n_unit_links++;
             }
             continue;
@@ -3703,7 +3741,8 @@ static int preplace_publish(HvMachine *m, HvRam *ram, uint64_t pg, HvBlock *nb, 
     uint32_t hh = hv_block_hash(nb->va, nb->pa, nb->flags);
     uint32_t seg = hv_translate_placed_seg();
     hv_tr_lock(m, HV_TR_PUBLISH);
-    if (m->flush_pending || __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) {
+    if (m->flush_pending || __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
+        hv_translate_placed_stale(m)) {
         hv_translate_discard_slots(m);
         hv_tr_unlock(m);
         return 0;
@@ -3953,14 +3992,17 @@ static int hv_translate_unit_try_impl(HvMachine *m, uint32_t cpu_index, uint64_t
         __atomic_or_fetch(&ram->smc[pg].mask, hv_code_bits(4ull * i, 4ull * (nb[nplaced].ninsns ? nb[nplaced].ninsns : 1)), __ATOMIC_SEQ_CST);
         __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) { hv_translate_discard_slots(m); break; }
+        uint32_t links_before = n_unit_links;
         if (hv_translate_place(m, &nb[nplaced]) != 0) { hv_translate_discard_slots(m); continue; }
         uint32_t seg = hv_translate_placed_seg();
         /* Publish this block at once (under the translation lock, as lookup does): its unit links all
            point at cold fallbacks until the unit's linker runs, so a CPU that finds it early runs its
            exits to the dispatcher correctly instead of a half-patched link. */
         hv_tr_lock(m, HV_TR_PUBLISH);
-        if (m->flush_pending || __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen) {
+        if (m->flush_pending || __atomic_load_n(&ram->page_gen[pg], __ATOMIC_SEQ_CST) != gen ||
+            hv_translate_placed_stale(m)) {
             hv_translate_discard_slots(m);
+            n_unit_links = links_before;
             hv_tr_unlock(m);
             break;
         }
@@ -4003,8 +4045,7 @@ static int hv_translate_unit_try_impl(HvMachine *m, uint32_t cpu_index, uint64_t
         for (uint32_t l = 0; l < nlinks; l++) {
             uint32_t *word = NULL;
             uint64_t target = 0;
-            hv_translate_unit_link_get(l, &word, &target);
-            if (!word) continue;
+            if (!hv_translate_unit_link_get(m, l, &word, &target) || !word) continue;
             uint64_t tpa = (page_pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (target & ((1ull << HV_TLB_PAGE_BITS) - 1));
             HvBlock *tb = hv_block_find(m, hv_block_hash(target, tpa, flags), target, tpa, flags, (uint32_t)gen);
             if (!tb || !tb->code) continue;
@@ -4053,6 +4094,7 @@ void hv_translate_page_async(HvMachine *m, const HvPageJob *job) {
 }
 
 uint32_t hv_translate_placed_seg(void) { return E.place_seg; }
+int hv_translate_placed_stale(HvMachine *m) { return placed_stale(m, E.place_seg, E.place_gen, E.place_epoch); }
 /* The last placement's cold part as a JIT word offset (~0: flat, none): what the placed-code image's
    capture records beside the block (core/jit_image.c), whose restore writes it back. Read before
    the next placement on this thread. */
@@ -4091,16 +4133,12 @@ void hv_translate_discard_slots(HvMachine *m) {
     e->nsite = 0;
 }
 
-/* The commit-side half of the placement guard (hv_evict_chain_refused, core/machine.h): the early
-   chain patched the exit's B to a block in the segment being taken back before the eviction began,
-   and the publish's wait on the translation lock (evict_begin holds it while it drops the segment's
-   blocks and flips its state) delivered the commit after the scan. Undo the patch: the site's B back
-   to its stub, the hot part's conditional back to the site, the slot unnamed -- the exit goes through
-   its stub, as an unchained exit already does. Nothing is tagged and nothing joins the segment's
-   incoming list, so no later eviction looks for a branch that no longer exists. Called under the
-   translation lock. Returns 1 when it undid something. */
-int hv_slot_chain_undo_evict(HvMachine *m, uint32_t target_seg, uint32_t idx) {
-    if (!hv_evict_chain_refused(m, target_seg)) return 0;
+/* Undo an early chain's patch (the site's B back to its stub, the hot part's conditional back to
+   the site, the slot unnamed): the exit goes through its stub, as an unchained exit already does.
+   Nothing is tagged and nothing joins the segment's incoming list, so no later eviction looks for
+   a branch that no longer exists. Called under the translation lock. Return 1 when it undid
+   something. */
+static int slot_chain_undo(HvMachine *m, uint32_t idx) {
     uint32_t *site = hv_slot_dec(m, m->slot_site[idx]), *stub = hv_slot_dec(m, m->slot_stub[idx]);
     uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
     if (site && stub) {
@@ -4120,6 +4158,16 @@ int hv_slot_chain_undo_evict(HvMachine *m, uint32_t target_seg, uint32_t idx) {
     m->slots[idx] = 0;
     m->slot_xa[idx] = 0;
     return 1;
+}
+
+/* The commit-side half of the placement guard (hv_evict_chain_refused, core/machine.h): the early
+   chain patched the exit's B to a block in the segment being taken back before the eviction began,
+   and the publish's wait on the translation lock (evict_begin holds it while it drops the segment's
+   blocks and flips its state) delivered the commit after the scan. The commit re-checks under the
+   lock and undoes the patch instead of tagging it in. */
+int hv_slot_chain_undo_evict(HvMachine *m, uint32_t target_seg, uint32_t idx) {
+    if (!hv_evict_chain_refused(m, target_seg)) return 0;
+    return slot_chain_undo(m, idx);
 }
 
 /* ram: HV_REVIVE, the block's page; its exits chained as placed are all within that page, so they go on its list. */
@@ -4144,8 +4192,14 @@ int hv_translate_commit_slots(HvMachine *m, HvRam *ram, uint64_t pg) {
             /* The early chain's patch can predate the eviction of the segment it points into: the
                publish waits on the translation lock (evict_begin holds it while it drops the
                segment's blocks and flips its state), and a commit that arrives after it sees the
-               eviction in flight. The patch is undone instead of tagged in. */
-            if (hv_slot_chain_undo_evict(m, target_seg, idx)) continue;
+               eviction in flight. The patch is undone instead of tagged in. The async worker can
+               also place, lose its CPU, and commit only after the target segment's eviction has
+               finished (its epoch moved): check that too. */
+            int undo = hv_evict_chain_refused(m, target_seg);
+            if (!undo && e->site_tvalid[k] && e->site_tseg[k] == target_seg &&
+                target_seg != HV_JIT_PIN_SEG && m->jit.seg_words && target_seg < HV_JIT_MAX_SEGS &&
+                e->site_tepoch[k] != m->jit.seg_epoch[target_seg]) undo = 1;
+            if (undo) { slot_chain_undo(m, idx); continue; }
             hv_slot_target_insert(m, target_seg, e->place_seg, idx, e->site[k].patched);
             /* Listed only when this slot's own B really was rewritten to a block by this placement: hv_invalidate_code
                takes a listed slot back to its stub, which is where an unpatched exit already goes, so writing that

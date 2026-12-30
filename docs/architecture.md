@@ -185,7 +185,15 @@ the pass on its own vCPU. The queue is a bounded FIFO (512 pages): with no worke
 the pass runs inline, and when the worker is behind the page is dropped (its
 blocks still translate on demand). The worker checks the page's generation when
 it starts, and the unit pass stamps a page with a compare-exchange so a racing
-CPU and worker run it once.
+CPU and worker run it once. Because the worker is not one of the CPUs an
+eviction parks, its publishes also check, under the translation lock, that the
+full-flush generation and the placed segment's epoch still match (`placed_stale`,
+`core/translate.c`): a block or unit link whose segment was taken back (or is
+being taken back) is discarded instead of published into code the writer is
+refilling, and an exit whose early-chained target's segment epoch moved is put
+back on its stub. `evict_begin` holds the translation lock from before phase 0's
+hash unlink to the state flip, so the worker's hash insert and incoming-list
+append cannot race them.
 
 `HvMmio.fast_read` lets a device answer a simple GPR load without the helper's
 save and restore of all 32 Q registers: `hv_mem_fast_device` (`core/mmu.c`,

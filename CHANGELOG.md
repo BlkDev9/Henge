@@ -6,6 +6,60 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The async page pass does not publish a block or link whose segment was taken back while it placed
+- The 2026-12-30 field log on `f414d62` (build `0.3.5 (101) f414d6277509`, iPad16,3 iPadOS 27.3,
+  macOS 15 guest Mac14,2, 4 CPUs, 2048 MB RAM, 1024 MB JIT region, `HV_PIN_MB=512`,
+  `HV_TRANS_CACHE_SPILL_MB=1024`, `HV_UNIT=1`, `HV_AOT=1`, `HV_ASYNC=1`, `HV_EVICT_INC=1`,
+  `HV_JIT_IMAGE=1`, `HV_STATS=0`, cold cache) crashed `signal 11 in translated code` about 52 s
+  after boot, after login: `full flushes 1, evictions 9`, ring 64 x 2097152 words (512 MB), 4.5 M
+  blocks translated, `fill seg 42, seq 9 moved 8`. The first fault is at pc rx+0x1744f60 (segment 2,
+  chunk 7 +0x44f60), far x6 0xdd1161e200, x7 0x1b3ce43c4, x28 the HvCpu (cpu 3); the reported
+  owning block is va 1b3ce43c4 flags 0x30 (EL0 DZE+UCI), 2 insns, code at rx+0x1744f58, pc +8 into
+  it. The faulting word `ldp x7, x6, [x6]` is the indirect-branch cache's way-0 load, and the IBC
+  dump shows `ijc table 0 set 22523 way 0 holds rx+1744f58`. The words before it (`ldr w6,
+  [x28,#exit_req]; cbnz; ldr x6,[salt]; eor x15,x16,x6; eor x7,x15,x15,lsr #16; ...; ubfx x7;
+  ldr x6,[ijc_tab]; add x6,x6,x7,lsl #7`) show rx+0x1744f58 was the middle of another block's IBC
+  lookup: with x7 stale as the block VA, `ldr x6,[x28,#ijc_tab] + (x7 << 7)` becomes the unmapped
+  0xdd1161e200. A second fault at pc rx+0x1766c94 (far 0xa4ace8, x7) is the inline TLB-entry `ldp
+  x7, x15, [x7]` at +36 into its reported block, whose three slot-building words at +24..+32 were
+  skipped: also an entry into a block's middle.
+- How it happens: with `HV_ASYNC`, the page worker (unit pass or `HV_AOT`'s cached starts) places
+  blocks and publishes them under the translation lock, but the worker is not one of the CPUs
+  `stop_the_world` parks for an eviction or full flush. A block placed in a segment just before
+  `evict_begin`, or during its phase 0, can be published after the segment's blocks were unlinked
+  from the hash and its chunks freed: `preplace_publish` and the unit pass inserted it into the
+  hash (and allocated its record on the evicted segment) without checking the segment's state, and
+  after `evict_done` the writer refilled that segment under the published block's `code` pointer,
+  which then lay in the middle of another block (or its address came from a block record in the
+  freed chunk). `fast_resume`/`hv_ijc_resolve` found the stale block in the hash and cached/followed
+  its old code address. Two narrower windows had the same shape: an early-chained exit whose target
+  segment finished evicting while the worker waited on the lock (`evict_state` back to 0, so the
+  existing in-flight guard missed it), and `evict_begin` taking the translation lock only after
+  phase 0 had already unlinked the segment's blocks from the hash while the worker could still
+  insert into it.
+- `core/translate.c`: `Emit` now records the placement's full-flush generation and ring segment
+  epoch (`place_gen`, `place_epoch`, generation read before `chunk_take`), and each early-chained
+  site's target segment and epoch. New `placed_stale` / `hv_translate_placed_stale` rejects a
+  placement when the generation moved, the segment's epoch changed (an eviction began or finished,
+  or a reset ran), or the segment is currently being evicted. `preplace_publish` and the unit pass
+  publish check it under the translation lock and discard slots (the unit pass also drops that
+  block's recorded unit links and stops the pass); the unit linker skips links whose source
+  placement is stale. `hv_translate_commit_slots` undoes an early chain whose target segment's
+  epoch moved even after the eviction completed (`slot_chain_undo`), as well as while it is in
+  flight. `core/translate.h` declares the check. `core/dispatch.c`: `evict_begin` takes the
+  translation lock before `hv_jit_evict_next` and phase 0's hash unlink, not after it, so the
+  worker's hash insert and incoming-list append cannot race the eviction's start.
+- `tests/test_jit.c`: new `test_unit_stale_publish` runs a page-unit pass with the first segment
+  marked as evicting (no block may be published), then with it clear (blocks publish), and checks
+  `hv_translate_placed_stale` for a fresh placement, an eviction in flight and an epoch moved after
+  placement. Verified on the build Mac: `test_jit` (13 programs x 2 seeds, 361 blocks), `test_aot`,
+  `test_jit_image`, `test_mmu`, `test_boot27`, `test_trans_cache`, `test_mem`, `test_exc`,
+  `test_workload`, `test_operands`, `test_classify`, `test_code_hash` and
+  `make ios-sim-lib IOS_STUBS=1` all pass/build. Not booted in a guest: the next log should show
+  the same boot without the mid-block signal, and a stale publish no longer appears after an
+  eviction or the image's full flush. `docs/architecture.md` says how the worker's publishes check
+  the generation and epoch.
+
 ### The branch-cache resolver checks the front cache's eviction epoch
 - The 2026-12-29 field log (build 0.3.5 (101) c6140e02cb7c, iPad16,3, iPadOS 27.3, 3072 MB guest RAM,
   768 MB JIT region as a 32-segment ring with a 512 MB pin tier, 4 CPUs) crashed `signal 11 in translated code`

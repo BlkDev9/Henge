@@ -47,6 +47,11 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
 int hv_translate_emit_nogroup(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_placed_seg(void);
+/* Whether the last placement's code is still valid where it was placed: a full flush has reset
+   the region, or the ring segment has been (or is being) taken back. The async page pass checks
+   this under the translation lock before publishing, since an eviction or flush can take the
+   segment away while the pass is still placing (core/translate.c). */
+int hv_translate_placed_stale(HvMachine *m);
 /* The last placement's cold part as a JIT word offset (~0: flat, none), read before the next
    placement on this thread: the placed-code image's capture records it beside the block. */
 uint32_t hv_translate_placed_cold(void);

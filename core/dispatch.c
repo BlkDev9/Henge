@@ -218,6 +218,12 @@ static void drain_slot_trash(HvMachine *m) {
    code is placed, so the drain's cursor cannot meet one that has been reused, and an entry the writer added (it does
    not, until the eviction is done) would come after evict_slots_n and be kept. */
 static void evict_begin(HvMachine *m, uint64_t t0) {
+    /* The translation lock from the first step to the state flip: the async worker (HV_ASYNC) is
+       not one of the parked CPUs, and its publish must either be complete before the eviction
+       starts or see it in flight. The lock also keeps its hash insert out of phase 0's unlinking
+       and its incoming-list append out of the list steal below. The scan below runs without it, as
+       before, and the unchain takes it back in batches. */
+    hv_tr_lock(m, HV_TR_EVICT_BLOCKS);
     /* The oldest segment; the ring keeps the writer out of it until this eviction is done. */
     uint32_t seg = hv_jit_evict_next(&m->jit);
     m->evict_seg = seg;
@@ -255,12 +261,6 @@ static void evict_begin(HvMachine *m, uint64_t t0) {
     }
     m->nblocks -= (int)dropped;
     m->stats.evict_blocks += dropped;
-    /* The translation lock from here to the state flip: the async worker (HV_ASYNC) is not one of
-       the parked CPUs, and its publish must either be complete before the scan reads the tags or
-       see the eviction in flight (hv_evict_chain_refused, the commit undoes the patch). The lock
-       also keeps its hash insert out of phase 0's unlinking. The scan below runs without it, as
-       before, and the unchain takes it back in batches. */
-    hv_tr_lock(m, HV_TR_EVICT_BLOCKS);
     uint64_t t1 = mach_absolute_time();
     m->stats.evict_phase[0] += t1 - t0;
     drain_slot_trash(m);
