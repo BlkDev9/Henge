@@ -6,6 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The kva histogram now answers the window question in the periodic stats
+- Issue #2's window instruments both collected on the device, but only one of them was readable
+  there: the simulated window's maps/unmaps stream in the stats (`core/dispatch.c`), while the kva
+  histogram (`HV_KVA_HIST`, which says where the kernel's TLB fills actually are) had no device
+  output path at all — `hv_kva_hist_dump` is called only by the Mac tool (`host/main.c`). A device
+  run could not answer where a direct-mapped window would go.
+- `core/mmu.c` gains `hv_kva_stats`: when `HV_KVA_HIST` is on and the histogram has traffic, the
+  periodic stats print one line — kernel fills/s (and what fell outside the histogram's range),
+  distinct pages/s, and, for window sizes 1/2/4/8/16/32/64/128 GB, the contiguous run of buckets
+  that catches the most fills, with the 128 GB one's starting address. That is the window's own
+  placement answer, no post-run processing. `core/dispatch.c` calls it from the stats block; a
+  `HV_KVA_HIST=1` line in Documents/henge-env.txt turns the measurement on for the next run.
+- Nothing else changes: `tlb_fill`'s `kva_note` and the simulated window were already in place.
+
 ### All-ASID TLBIs drop the named pages' cached targets, not the whole user branch cache
 - xnu invalidates nearly every single-page unmap with VAALE1IS/VAAE1IS (every address space), and big
   unmaps with the range forms. `core/mmu.c`'s `ijc_drop_va` and `hv_ijc_drop_range` answered an ASID of

@@ -1922,6 +1922,7 @@ static void print_stats(HvCpu *cpu) {
                         kw[HV_KW_MAPS], kw[HV_KW_UNMAPS], kw[HV_KW_VA_OPS], kw[HV_KW_RANGE_OPS], kw[HV_KW_ALL_OPS], kw[HV_KW_ALL_LOCAL],
                         kw[HV_KW_ALL_PAGES], (unsigned long long)hv_kw_live());
         }
+        hv_kva_stats(stderr, now - m->stats_last); /* HV_KVA_HIST: where the kernel's TLB fills are, for the window decision */
         fprintf(stderr, "  whole-TLB flushes/s: TLBI all here %.0f, TLBI all shared %.0f, SCTLR %.0f, TTBR1 %.0f, TCR %.0f, MAIR %.0f, range of all %.0f, requests overflowed %.0f\n",
                 RATE(flush_why[0]), RATE(flush_why[1]), RATE(flush_why[2]), RATE(flush_why[3]), RATE(flush_why[4]), RATE(flush_why[5]),
                 RATE(flush_why[6]), RATE(flush_why[7]));

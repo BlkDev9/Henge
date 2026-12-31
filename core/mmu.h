@@ -66,6 +66,10 @@ void hv_wc_dump(struct HvMachine *m);
    table-building must never be served from it. */
 void hv_wc_gate_set(int on);
 void hv_kva_hist_dump(FILE *f); /* HV_KVA_HIST, see mmu.c */
+/* One line of the periodic stats: where the kernel's TLB fills are (HV_KVA_HIST), so a run on the
+   device answers where a direct-mapped window (issue #2) would go and how much it would catch.
+   dt_ns is the stats interval; integer only (mmu.c runs with the guest's SIMD registers live). */
+void hv_kva_stats(FILE *f, uint64_t dt_ns);
 /* A big range of kernel VAs: its kernel entries and cached branch targets, not every process's entries. */
 void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len);
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len);

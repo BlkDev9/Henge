@@ -1588,6 +1588,68 @@ void hv_kva_hist_dump(FILE *f) {
         if (kva_fills[g]) fprintf(f, "kva gb %d fills %llu pages %llu\n", g, (unsigned long long)kva_fills[g], (unsigned long long)kva_pages_n[g]);
 }
 
+/* One stats line (HV_KVA_HIST, for issue #2's window decision on the device): the fill rate of the
+   kernel's TLB fills, and, for window sizes 1-128 GB, the contiguous run of buckets that catches the
+   most of them -- the window's own answer to where it goes and what it is worth. All integer: mmu.c
+   is compiled with the guest's SIMD registers live, so no floating point. dt_ns is the interval. */
+static uint64_t kva_last_fills[KVA_GBS], kva_last_pages[KVA_GBS], kva_last_below, kva_last_above;
+void hv_kva_stats(FILE *f, uint64_t dt_ns) {
+    if (kva_on <= 0 || !dt_ns) return;
+    uint64_t below = __atomic_load_n(&kva_below, __ATOMIC_RELAXED);
+    uint64_t above = __atomic_load_n(&kva_above, __ATOMIC_RELAXED);
+    static uint64_t fills[KVA_GBS]; /* per second */
+    static uint64_t last_total;
+    uint64_t total = 0, kernel = 0;
+    for (int g = 0; g < KVA_GBS; g++) {
+        uint64_t now = __atomic_load_n(&kva_fills[g], __ATOMIC_RELAXED);
+        fills[g] = (now - kva_last_fills[g]) * 1000000000ull / dt_ns;
+        kva_last_fills[g] = now;
+        total += now;
+        kernel += fills[g];
+    }
+    if (total == last_total) return; /* nothing new: the line would say nothing */
+    last_total = total;
+    if (kernel < 1000) return; /* too little traffic yet to be worth a line */
+    uint64_t below_rate = (below - kva_last_below) * 1000000000ull / dt_ns;
+    uint64_t above_rate = (above - kva_last_above) * 1000000000ull / dt_ns;
+    kva_last_below = below, kva_last_above = above;
+    /* Prefix sums, then the best contiguous run of each size (a window is one contiguous range). */
+    static uint64_t pre[KVA_GBS + 1];
+    for (int g = 0; g < KVA_GBS; g++) pre[g + 1] = pre[g] + fills[g];
+    uint64_t best[8] = {0};
+    static const int run[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    for (int r = 0; r < 8; r++)
+        for (int g = 0; g + run[r] <= KVA_GBS; g++) {
+            uint64_t v = pre[g + run[r]] - pre[g];
+            if (v > best[r]) best[r] = v;
+        }
+    /* Where the biggest plausible reservation starts, with its own address for the log. */
+    int g128 = -1;
+    uint64_t b128 = 0;
+    for (int g = 0; g + 128 <= KVA_GBS; g++) {
+        uint64_t v = pre[g + 128] - pre[g];
+        if (v > b128) b128 = v, g128 = g;
+    }
+    uint64_t distinct = 0;
+    for (int g = 0; g < KVA_GBS; g++) {
+        uint64_t now = __atomic_load_n(&kva_pages_n[g], __ATOMIC_RELAXED);
+        distinct += (now - kva_last_pages[g]) * 1000000000ull / dt_ns;
+        kva_last_pages[g] = now;
+    }
+    /* Percentages, one decimal, as permille so the integer math stays exact. */
+    uint64_t all = kernel + below_rate + above_rate;
+#define KVA_PCT(v) ((v) * 1000 / (all ? all : 1))
+    fprintf(f, "  kva fills (simulated window, HV_KVA_HIST): %lluK/s of %lluK/s in the histogram's range (%lluK below, %lluK above), %lluK distinct pages/s; best runs catch %llu.%llu/%llu.%llu/%llu.%llu/%llu.%llu/%llu.%llu/%llu.%llu/%llu.%llu/%llu.%llu%% of fills at 1/2/4/8/16/32/64/128 GB, the 128 GB one from bucket %d (%llx)\n",
+            (unsigned long long)(kernel / 1000), (unsigned long long)(all / 1000),
+            (unsigned long long)(below_rate / 1000), (unsigned long long)(above_rate / 1000), (unsigned long long)(distinct / 1000),
+            KVA_PCT(best[0]) / 10, KVA_PCT(best[0]) % 10, KVA_PCT(best[1]) / 10, KVA_PCT(best[1]) % 10,
+            KVA_PCT(best[2]) / 10, KVA_PCT(best[2]) % 10, KVA_PCT(best[3]) / 10, KVA_PCT(best[3]) % 10,
+            KVA_PCT(best[4]) / 10, KVA_PCT(best[4]) % 10, KVA_PCT(best[5]) / 10, KVA_PCT(best[5]) % 10,
+            KVA_PCT(best[6]) / 10, KVA_PCT(best[6]) % 10, KVA_PCT(b128) / 10, KVA_PCT(b128) % 10,
+            g128, (unsigned long long)(KVA_BASE + ((uint64_t)g128 << kva_shift)));
+#undef KVA_PCT
+}
+
 /* Measuring (issue #2): how often a direct-mapped window onto the kernel's memory would map a page in (its first
    touch since the window last let it go) and take pages back (the guest's TLBIs that cover them). HV_KWINDOW_SIM=1 keeps
    a stamp per 16 KB page of kernel VA from KW_BASE: the page is in the window if its stamp is the current generation,
