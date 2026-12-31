@@ -2,6 +2,7 @@
 #include "translate.h"
 #include "trans_cache.h"
 #include "jit_image.h"
+#include "anchor.h"
 
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -238,11 +239,113 @@ static int test_restore_slide(void) {
     return bad;
 }
 
+/* The pinned tier (HV_PIN_MB): the kernel's high-VA EL1 text goes there, past the ring words, and
+   the ring has not wrapped in a short session -- the capture's order check read "off >= ring.used"
+   for it (the pin tier is always past the ring cursor) and left every one of its blocks out, which
+   is what the 2026-12-31 field log's save did ("142110 placed after the snapshot", 258 blocks
+   written): the kernel and shared cache never reached the file. The restore's own window check
+   refused such a record the same way. The program runs as EL1 at a high VA (what pins), and the
+   whole image still saves and comes back. */
+static int run_jit_va(HvMachine *m, const TestProgram *p, const HvCpu *init, HvCpu *out, uint64_t va) {
+    HvCpu *cpu = out;
+    hv_cpu_reset(cpu, m);
+    memcpy(cpu->x, init->x, sizeof cpu->x);
+    memcpy(cpu->v, init->v, sizeof cpu->v);
+    cpu->sp = init->sp;
+    cpu->nzcv = init->nzcv;
+    cpu->fpcr = init->fpcr;
+    cpu->fpsr = init->fpsr;
+    cpu->cpacr_el1 = 3u << 20; /* FP enabled */
+    cpu->pc = va;
+    m->stop_pc = va + ((const char *)p->end - (const char *)p->start);
+    int r = hv_run(cpu);
+    if (r != HV_EXIT_HALT) {
+        printf("  %s: dispatcher returned %d at pc %llx (insn %08x)\n", p->name, r,
+               (unsigned long long)cpu->pc, cpu->exit_insn);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_pinned_tier(void) {
+    static HvMachine m;
+    setenv("HV_JIT_IMAGE", "1", 1);
+    setenv("HV_PIN_MB", "1", 1);
+    if (hv_machine_init(&m, 16u << 20)) return 1;
+    unsetenv("HV_PIN_MB");
+    uint8_t *stack, *buf;
+    add_test_ram(&m, &stack, &buf);
+    /* The kernel image's copy, at a high VA: its blocks are EL1 high-VA code, which pins. */
+    const uint64_t PIN_VA = 0xfffffe0010000000ull;
+    uint8_t *pinhost = aligned_alloc(16384, 16384);
+    if (!pinhost) exit(1);
+    memset(pinhost, 0, 16384);
+    if (hv_machine_add_ram(&m, PIN_VA, 16384, pinhost, 1) != 0) exit(1);
+    uint64_t anchor = (uint64_t)(uintptr_t)jit_programs_begin & ~0x3fffull;
+    int bad = m.jit.pin_words == 0;      /* the pin tier must exist for this test to mean anything */
+    bad |= cache_ready(&m, anchor) != 0;
+    static const TestProgram ap = TEST_PROGRAM(callloop);
+    size_t len = (size_t)((const char *)ap.end - (const char *)ap.start);
+    memcpy(pinhost, ap.start, len);
+    TestProgram kp = {"callloop-pinned", ap.native, pinhost, pinhost + len};
+static HvCpu init, native, jit, again, expect;
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 19, sp);
+    run_native(&ap, &init, &native, NULL);
+    /* The copy runs one slide above the native original: a PC-derived register (x30 after its
+       call) differs by exactly the slide. (HvCpu is tens of MB: no copy on the stack.) */
+    memcpy(&expect, &native, sizeof expect);
+    expect.x[30] += (uint64_t)PIN_VA - (uint64_t)(uintptr_t)ap.start;
+    if (!bad) bad = run_jit_va(&m, &kp, &init, &jit, PIN_VA);
+    if (!bad) bad = compare_cpus("callloop-pinned", &expect, &jit);
+    bad |= placed_blocks(&m) == 0;
+    bad |= m.jit.pin_used == 0;          /* the blocks did land in the pinned tier */
+    const char *path = "build/test-jit-image-pinned.bin";
+    if (!bad) bad = hv_jit_image_save(&m, path, hv_machine_cache_fingerprint(&m)) != 0;
+    if (!bad) save_words(&m);
+    if (!bad) hv_flush_blocks(&m);
+    bad |= placed_blocks(&m) != 0;
+    m.text_anchor = anchor;
+    hv_trans_cache_set_anchor(&m.trans_cache, anchor);
+    uint64_t blocks_before = m.stats.image_blocks;
+    if (!bad) bad = hv_jit_image_restore(&m, path, hv_machine_cache_fingerprint(&m)) != 0;
+    bad |= m.stats.image_blocks <= blocks_before;
+    size_t at = 0;
+    uint32_t old_w = 0, new_w = 0;
+    if (!bad && words_differ(&m, &at, &old_w, &new_w)) {
+        bad = 1;
+        printf("  words differ at word %zu: %08x -> %08x\n", at, old_w, new_w);
+    }
+    m.stats_interval = 1000000;
+    m.stats.cache_replays = 0;
+    if (!bad) bad = run_jit_va(&m, &kp, &init, &again, PIN_VA);
+    if (!bad) bad = compare_cpus("callloop-pinned", &expect, &again);
+    bad |= m.stats.cache_replays != 0;
+    if (bad) {
+        int seg = -1;
+        for (uint32_t h = 0; h < HV_BLOCK_HASH && seg < 0; h++)
+            for (HvBlock *b = m.hash[h]; b && seg < 0; b = b->next)
+                seg = (int)hv_jit_seg_of(&m, b->code);
+        printf("  pinned blocks %llu, pin_used %zu (pin_words %zu, first seg %d)\n",
+               (unsigned long long)m.stats.image_blocks, m.jit.pin_used, m.jit.pin_words, seg);
+    }
+    hv_trans_cache_free(&m.trans_cache);
+    hv_machine_free(&m);
+    free(stack);
+    free(buf);
+    free(pinhost);
+    printf("the pinned tier's blocks come back too: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0); /* a crash's last line still shows */
     int bad = 0;
     bad |= test_restore_same_place();
     bad |= test_restore_stale_page();
     bad |= test_restore_slide();
+    bad |= test_pinned_tier();
     free(saved_words);
     printf("%s\n", bad ? "FAIL" : "ok");
     return bad;

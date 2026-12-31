@@ -6,6 +6,33 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The placed-code image works again: the pinned tier's blocks are captured and restored, and one save writes one fingerprint
+- **The capture's order check refused every pinned block whenever the ring had not wrapped**
+  (`core/jit_image.c`). A pinned block's words sit past the ring's words (`hv_jit_ring_words`),
+  which the ring's cursor is always below while it has not wrapped, so `off >= ring.used` read
+  true for all of them and the save counted them "placed after the snapshot": the 2026-12-31
+  field log's save wrote 258 blocks and left out all 142110 pinned ones, and with them the
+  kernel and the dyld shared cache -- the code a boot most wants back -- never reached the file.
+  The restore's own window check refused such a record the same way, so a file that did hold one
+  was refused whole. Both checks are tier-aware now: a ring-tier offset is bounded by the ring's
+  cursor, a pinned-tier offset by its own cursor (`pin_used`), whose space nothing takes back
+  during a save. `tests/test_jit_image.c` gained the case: a machine with `HV_PIN_MB=1` whose
+  program runs as EL1 at a high VA (what pins), saved with the ring unwrapped, restored whole,
+  and run again from the restored code with nothing replayed.
+- **The image and the cache file of one save carry the same fingerprint** (`core/machine.c`,
+  `core/trans_cache.c`). The dump writes the cache's own fingerprint (`c->fingerprint`); the
+  image saved beside it computed a fresh one -- and a knob change landing between the two left
+  the pair split, so the next boot took the cache and refused the image: the 2026-12-31 log's
+  every boot logged "another build's, another settings set's or another guest's" for an image
+  whose cache beside it loaded warm. The dump now leaves what it wrote in
+  `HvTransCache.dump_fingerprint`, and the image embeds that.
+- **A save called while the guest runs writes no image** (`core/machine.c`, `host/vm.c`).
+  `hv_machine_trans_cache_save` takes a `save_image` flag: the app going to the background and
+  the cache saver's timer pass 0 (their dump still runs), and a save while the machine stops
+  passes 1. The image's walk reads every live block's plan and words under the translation lock,
+  which on a 4M-block cache froze the guest for 14.4 s in that log -- long enough for the
+  session watchdog to call it "the guest isn't starting".
+
 ### Guest P/E CPU topology was tried and reverted: the VMAPPLE kernel has no AMP support
 - The extra vCPU was marked as an efficiency cluster in the guest's device tree (cluster-type
   'P'/'E', Aff1 1 on E CPUs, cluster-id). The first boot reached XNU and then panicked:

@@ -731,7 +731,7 @@ static inline HvStats *hv_cpu_stats(HvCpu *cpu) {
 /* The machine's counters plus every CPU's own (the keyed tables small_at and flush_pc are the machine's alone). */
 /* Write the persistent translation cache to `path` now (see trans_cache.h). A no-op that returns
    -1 when no dump path was given to this machine: recording only runs when one was. */
-int hv_machine_trans_cache_save(HvMachine *m, const char *path);
+int hv_machine_trans_cache_save(HvMachine *m, const char *path, int save_image);
 /* The cache's fingerprint for this boot (the emitter's stamp, the knobs that change what it
    writes, the block shape and the guest's id): what the placed-code image is checked against. */
 uint64_t hv_machine_cache_fingerprint(HvMachine *m);

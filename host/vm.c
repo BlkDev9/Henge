@@ -803,7 +803,7 @@ void hv_vm_trans_cache_save(void) {
     const char *path = m.trans_cache_path;
     if (!path) return;
     pthread_mutex_lock(&cache_save_mu);
-    if (cache_available) hv_machine_trans_cache_save(&m, path);
+    if (cache_available) hv_machine_trans_cache_save(&m, path, 0); /* the guest runs: no image walk (core/machine.c) */
     pthread_mutex_unlock(&cache_save_mu);
 }
 
@@ -1058,7 +1058,7 @@ void hv_vm_destroy(void) {
     stop_cache_saver();
     /* Before the board unmaps the guest RAM: the placed-code image reads each block's page to check
        it against the plan, so it cannot be written once vmapple_destroy has unmap'ed it. */
-    hv_machine_trans_cache_save(&m, m.trans_cache_path);
+    hv_machine_trans_cache_save(&m, m.trans_cache_path, 1);
     m.trans_cache_saved = 1;
     hv_vmapple_destroy(&board);
     hv_disk_close(&disk);

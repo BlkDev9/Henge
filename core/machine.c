@@ -1420,7 +1420,7 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
    back into the arena), and how many plans making room dropped (evicted). A spill_written far
    past spill_hits is the gate writing plans nothing asks for; spill_cold at its budget with a boot
    that went on is the budget having been spent, and everything past it dropped unrecorded. */
-int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
+int hv_machine_trans_cache_save(HvMachine *m, const char *path, int save_image) {
     if (!m || !path || !*path || !m->trans_cache.recording) return -1;
     if (hv_trans_cache_dump(&m->trans_cache, path) != 0) {
         fprintf(stderr, "hengevm: trans cache: could not write %s\n", path);
@@ -1437,14 +1437,26 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
             (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
     /* The placed-code image beside it (HV_JIT_IMAGE, core/jit_image.c): what this boot placed, at
        the offsets it placed it, for the next boot to put back at the stop the anchor asks for.
-       Saved by the save caller after the cache dump, and before any teardown in hv_machine_free. */
-    if (hv_knob[HV_K_IMAGE]) {
+       Saved by the save caller after the cache dump, and before any teardown in hv_machine_free.
+       It carries the fingerprint the dump just wrote (c->dump_fingerprint), not a fresh one: a
+       knob change landing between the dump and a fresh computation would leave the two files of
+       one save under different fingerprints, and the next boot would take the cache and refuse
+       the image -- the 2026-12-31 log refused the image at every boot this way while the cache
+       beside it loaded warm.
+
+       `save_image` is 0 for a save called while the guest runs (the app going to the background,
+       the cache saver's timer): the image walk reads every live block's plan and words under the
+       translation lock, which on a 4M-block cache is seconds of the guest frozen -- the
+       2026-12-31 log's background save held the machine for 14.4 s, long enough for the session
+       watchdog to call it "the guest isn't starting". A save while the machine stops (host/vm.c's
+       destroy, hv_machine_free) still writes it. */
+    if (save_image && hv_knob[HV_K_IMAGE]) {
         size_t plen = strlen(path);
         char *ipath = malloc(plen + 5);
         if (ipath) {
             memcpy(ipath, path, plen);
             memcpy(ipath + plen, ".jit", 5);
-            if (hv_jit_image_save(m, ipath, trans_cache_fingerprint(m)) != 0)
+            if (hv_jit_image_save(m, ipath, tc->dump_fingerprint) != 0)
                 fprintf(stderr, "hengevm: jit image: not written (%s)\n", ipath);
             free(ipath);
         }
@@ -1461,7 +1473,7 @@ void hv_machine_free(HvMachine *m) {
        so no boot ever had an image to restore. host/vm.c saves them before the board unmaps the guest
        RAM (the image would fault on an unmapped page); the cache's own free stays at the end, after
        the write. */
-    if (!m->trans_cache_saved) hv_machine_trans_cache_save(m, m->trans_cache_path);
+    if (!m->trans_cache_saved) hv_machine_trans_cache_save(m, m->trans_cache_path, 1);
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);

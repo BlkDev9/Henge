@@ -2097,6 +2097,7 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
     }
     size_t count = c->count, arena_len = c->arena_len;
     uint64_t fingerprint = c->fingerprint;
+    c->dump_fingerprint = fingerprint; /* what this dump writes; the image beside it embeds the same */
     size_t live = 0;
     int whole = 1;
     for (size_t i = 0; whole && i < count; i++) {

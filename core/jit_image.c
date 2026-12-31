@@ -182,8 +182,17 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
                 if (off >= (size_t)r->capacity) continue;
                 if (!img_in_ring(r, (uint32_t)off) && !img_in_pin(r, (uint32_t)off)) continue;
                 /* A block the writer placed after this save's ring snapshot cannot go back at its
-                   offset: the next boot would refuse the whole file for it. Left to its plan. */
-                if (!ring.wrapped && off >= ring.used) { nskip_order++; continue; }
+                   offset: the next boot would refuse the whole file for it. Left to its plan.
+                   The bound is the ring tier's alone: the pinned tier sits past the ring words,
+                   which the ring cursor is always below while it has not wrapped, so the check
+                   above would leave out every pinned block -- the 2026-12-31 log's save left out
+                   all 142110 of them that way and the dyld shared cache never reached the file.
+                   The pin tier's own cursor (ring.pin_used) bounds it, and no reset can take its
+                   space back during a save. */
+                if (!ring.wrapped && (size_t)off < hv_jit_ring_words(r) && off >= ring.used) {
+                    nskip_order++;
+                    continue;
+                }
                 /* The plan by exact key, with the bytes' hash checked against what the page holds now:
                    the association is to the bytes, not to a slot an entry could have been reused for. */
                 uint32_t ninsns = b->ninsns;
@@ -702,8 +711,22 @@ int hv_jit_image_restore(HvMachine *m, const char *path, uint64_t fingerprint) {
                 recs_ok = 0;
                 break;
             }
-            /* An unwrapped ring has no code past the writer's position: a record there is not one of ours. */
-            if (!wrapped && (rc->hot_off >= used64 || (rc->cold_words && rc->cold_off >= used64))) { recs_ok = 0; break; }
+            /* An unwrapped ring has no code past the writer's position in the ring tier, and the
+               pinned tier none past its own cursor (the head's pin_used, +48): a record beyond
+               its tier's bound is not one of ours. Pinned blocks' offsets sit past the ring
+               words, which the ring cursor is always below while it has not wrapped -- the same
+               shape the capture's order check once refused them for (the 2026-12-31 log's save
+               left out all 142110 of them). */
+            if (!wrapped) {
+                size_t ring_words = hv_jit_ring_words(r);
+                uint64_t pin_used64 = get_u64(map + 48);
+                int bad = (size_t)rc->hot_off < ring_words ? rc->hot_off >= used64
+                    : (size_t)(rc->hot_off - ring_words) >= pin_used64;
+                if (!bad && rc->cold_words)
+                    bad = (size_t)rc->cold_off < ring_words ? rc->cold_off >= used64
+                        : (size_t)(rc->cold_off - ring_words) >= pin_used64;
+                if (bad) { recs_ok = 0; break; }
+            }
             nsites += rc->nsite;
             order[i] = rc;
         }

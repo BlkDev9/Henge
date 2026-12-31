@@ -382,6 +382,11 @@ typedef struct HvTransCache {
     struct HvTransSpill *spill;
     uint64_t spill_written;    /* plans appended to it (diagnostics) */
     uint64_t spill_hits;       /* plans replayed from it (diagnostics) */
+    /* What the last dump wrote to the file's header: read after a successful dump by the save
+       caller that writes the placed-code image beside it, so the two files of one save carry the
+       same fingerprint whatever a knob change lands between the dump and the image's own
+       fingerprint computation (the 2026-12-31 log: cache accepted, image refused, every boot). */
+    uint64_t dump_fingerprint;
     /* Bytes of cold plans (a block the recording gate did not keep) the ring has taken this boot.
        Reading it in the gate is racy by a plan or two, which is what it is for: an exact count here
        would be another lock on the translation path. */
