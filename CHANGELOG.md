@@ -6,31 +6,18 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The extra vCPU is an efficiency CPU to the guest too, not a fourth identical core
-- macOS only schedules background work onto efficiency cores when its device tree says which CPUs
-  are which: XNU's `ml_parse_cpu_topology` reads each `/cpus/cpuN` node's `cluster-type` (`'P'`/`'E'`)
-  and derives the cluster from Aff1 of its `reg`. The VM's tree had neither, and every vCPU had
-  Aff1 0, so macOS saw one flat cluster and load-balanced onto the 4th vCPU just as on the other
-  three — the one iOS parks on an efficiency core under the QoS split above.
-- With more vCPUs than the host's performance cores (and no installer boot, and `HV_DT_FIXUP` not
-  `off`), `host/vm.c` now sets `HvCfgParams.perf_cpus`: CPUs 0..perf-1 are the performance cluster
-  (Aff1 0) and the rest the efficiency cluster (Aff1 1). `devices/cfg.c` gives AVPBooter those
-  `cpu_ids`, `devices/vmapple.c` sets each vCPU's MPIDR with the same Aff1 (Aff0 stays the CPU
-  index), and `devices/gicv3.c` routes an SPI by the full Aff1/Aff0 (a flat Aff0 still falls back
-  to CPU c). PSCI `CPU_ON`/`AFFINITY_INFO` in `core/exception.c` match the full affinity and still
-  accept a firmware's linear CPU index.
-- `host/dt_fixup.c` marks the finished ADT's CPU nodes before XNU reads them: `reg` gains Aff1 1 on
-  the efficiency CPUs, `cpu-id` stays the logical index, and `cluster-type`/`cluster-id` are written
-  by renaming the firmware's generic `peripheral-frequency`/`memory-frequency` slots in place — no
-  node grows, so it fits the final tree's small zero slack. The `HV_CPU_CLUSTERS=0`/`off` switch
-  disables the split for an A/B boot. No conflict with the host QoS split: that places the vCPU
-  thread, this tells macOS which vCPUs are the slow ones. `HV_QOS=init` still gets the guest P/E
-  topology (its host threads just all run at one class).
-- Checked on the build Mac: `test_dt_fixup` (including the new CPU cluster test), `test_devices`
-  (742 checks), `test_shutdown`, `test_exc`, `build/vm.o` and `make ios-sim-lib IOS_STUBS=1` pass.
-  Not yet booted in a guest: the log's `CPU clusters: CPUs 0-2 performance, 3-3 efficiency` and
-  `sysctl hw.nperflevels hw.perflevel0.name hw.perflevel1.name` (expect 2, Performance, Efficiency)
-  are the check.
+### Guest P/E CPU topology was tried and reverted: the VMAPPLE kernel has no AMP support
+- The extra vCPU was marked as an efficiency cluster in the guest's device tree (cluster-type
+  'P'/'E', Aff1 1 on E CPUs, cluster-id). The first boot reached XNU and then panicked:
+  `cpu 3 failed to boot for the first time, waited 1 seconds`; CPUs 3 and 4 hung in XNU's secondary
+  reset vector (`start.s`), which masks MPIDR to 8 bits because `HAS_CLUSTER` is undefined for
+  ARM64_BOARD_CONFIG_VMAPPLE, while their DT `reg` and MPIDR had Aff1 = 1 (0x103).
+- Even with flat affinity, the VMAPPLE kernel is built with `MAX_CPU_CLUSTERS 1` and without
+  `__ARM_AMP__` (`pexpert/pexpert/arm64/board_config.h` / `VMAPPLE.h` includes no H*.h), so a P/E
+  `cluster-type` pair cannot form two clusters (P maps to `phys_cluster_id` 1, past
+  `MAX_CPU_CLUSTER_PHY_ID` 0, and two psets overrun `MAX_PSETS` 1). True guest-side P/E scheduling
+  needs an XNU change, not a device-tree change, so the feature is reverted and the guest stays one
+  flat cluster. The host QoS split below is independent and stays.
 
 ### A vCPU beyond the host's performance cores runs on an efficiency core instead of sharing one
 - The 2026-12-31 4-CPU log (iPad16,3, 9-core M4 = 3 performance + 6 efficiency cores) showed the

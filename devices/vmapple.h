@@ -56,7 +56,6 @@ typedef struct HvVmapple {
     HvMachine *m;
     HvCpu *cpu;
     int ncpus;
-    int perf_cpus;           /* CPUs 0..perf_cpus-1 in cluster Aff1 0, the rest in Aff1 1; 0: one cluster */
     HvGic *gic;
     HvPl011 *uart;
     HvPl031 *rtc;

@@ -361,8 +361,6 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     b->cpu = cpu;
     b->ncpus = cfg->nr_cpus ? (int)cfg->nr_cpus : 1;
     if (b->ncpus > HV_MAX_CPUS) b->ncpus = HV_MAX_CPUS;
-    b->perf_cpus = cfg->perf_cpus ? (int)cfg->perf_cpus : 0;
-    if (b->perf_cpus > b->ncpus) b->perf_cpus = b->ncpus;
     b->ram_size = ram_size;
     /* HV_RAM_FILE: guest RAM in a file. iOS's memory limit counts anonymous
        pages and not pages of a mapped file, which it can also write out and
@@ -505,7 +503,7 @@ void hv_vmapple_reset_cpu(HvVmapple *b) {
     for (int i = 0; i < b->ncpus; i++) {
         HvCpu *c = &b->cpu[i];
         hv_cpu_reset_index(c, b->m, (uint32_t)i);
-        c->mpidr = 0x80000000u | hv_cpu_affinity((uint32_t)i, (uint32_t)b->perf_cpus); /* Aff0 = CPU index, Aff1 = cluster; bit 31 RES1 */
+        c->mpidr = 0x80000000u | (uint32_t)i; /* Aff0 = the config's cpu_ids[i], bit 31 RES1 */
         c->pc = VMAPPLE_FIRMWARE;
         c->off = i != 0; /* secondaries wait for PSCI CPU_ON */
     }

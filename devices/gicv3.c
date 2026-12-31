@@ -102,16 +102,10 @@ static int running_priority(HvGic *g, int c) {
     return (int)g->cpu[c].running;
 }
 
-/* Which CPU an SPI goes to: IROUTER's Aff1/Aff0 as the CPU's MPIDR reports them, or CPU 0 for
-   "any" (IRM). A flat Aff0 (the old one-cluster encoding) still names CPU c. */
+/* Which CPU an SPI goes to: IROUTER's Aff0 (one cluster), or CPU 0 for "any" (IRM). */
 static int target_of(HvGic *g, int i) {
     uint64_t r = g->route[i];
     if ((r >> 31) & 1) return 0;
-    uint32_t aff = (uint32_t)(r & 0xffffff);
-    for (int c = 0; c < ncpus(g); c++) {
-        uint64_t mp = g->m->cpus[c] ? g->m->cpus[c]->mpidr & 0xffffff : (uint64_t)c;
-        if (mp == aff) return c;
-    }
     int c = (int)(r & 0xff);
     return c < ncpus(g) ? c : 0;
 }

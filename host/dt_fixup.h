@@ -99,12 +99,6 @@ void hv_dt_fixup_set_display_identity(int enabled);
    the identity: start() takes it, and a start with no call writes 0, as Apple's
    own trees do. */
 void hv_dt_fixup_set_display_corner(uint32_t radius);
-/* Whether the vCPUs are split across an efficiency cluster for the next start: when there
-   are more than `perf` CPUs, CPUs 0..perf-1 are the performance cluster (Aff1 0) and the
-   rest the efficiency cluster (Aff1 1), and the finished tree's CPU nodes get the cluster
-   keys XNU reads (cluster-type, cluster-id, Aff1 in reg). One shot, like the identity:
-   start() takes it and clears it. Call before hv_dt_fixup_start. */
-void hv_dt_fixup_set_cpu_clusters(int ncpus, int perf);
 /* Start the background scan thread (does not stall the guest's CPU). */
 void hv_dt_fixup_run(void);
 /* The guest's kernel is about to execute its first high-VA EL1 block (XNU entry), before

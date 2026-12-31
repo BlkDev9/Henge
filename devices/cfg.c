@@ -107,8 +107,7 @@ uint8_t *hv_cfg_create(HvMachine *m, uint64_t pa, const HvCfgParams *p) {
     memcpy(c->mac_en1, p->mac_en1, 6);
     memcpy(c->mac_wifi0, p->mac_wifi0, 6);
     memcpy(c->mac_bt0, p->mac_bt0, 6);
-    for (uint32_t i = 0; i < c->nr_cpus && i < 0x80; i++)
-        c->cpu_ids[i] = hv_cpu_affinity(i, p->perf_cpus);
+    for (uint32_t i = 0; i < c->nr_cpus && i < 0x80; i++) c->cpu_ids[i] = i;
     /* QEMU fills this with "1234", so every machine built on it reports one serial. When nothing
        names one (--serial), derive it from the ECID: the machine's existing identity, stable across
        boots and different for every machine (devices/serial.c). */

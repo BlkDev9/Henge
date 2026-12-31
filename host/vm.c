@@ -57,7 +57,6 @@ static int refresh_started;
 static int legacy_identity;
 static HvDisk disk = {.fd = -1, .wfd = -1}, aux = {.fd = -1, .wfd = -1};
 static int machine_created, signals_installed;
-static int hv_vm_perf_cores(void);
 static uint64_t boot_args_offset;
 static double boot_last_scan;
 static int net_on;
@@ -918,22 +917,9 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         snprintf(id.model_number, sizeof id.model_number, "%s", c->model_number);
     if (c->identity_uuid) parse_uuid(c->identity_uuid, id.uuid);
     legacy_identity = c->legacy_identity != 0;
-    /* The vCPUs are split the way the host's cores are: CPUs up to the host's performance-core
-       count form the guest's performance cluster (Aff1 0), the rest its efficiency cluster
-       (Aff1 1), and the tree fixup marks the same CPUs in the tree XNU reads. With
-       HV_DT_FIXUP=0/off, HV_CPU_CLUSTERS=0/off, or an installer boot the guest stays one flat
-       cluster, as it always was. */
-    int cpu_perf = 0;
-    {
-        const char *dt = getenv("HV_DT_FIXUP"), *cl = getenv("HV_CPU_CLUSTERS");
-        int off = (dt && (!strcmp(dt, "0") || !strcmp(dt, "off"))) ||
-                  (cl && (!strcmp(cl, "0") || !strcmp(cl, "off")));
-        int perf = hv_vm_perf_cores();
-        if (!c->installer && !off && perf > 0 && ncpus > perf) cpu_perf = perf;
-    }
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
                        .omit_sound_device = c->omit_sound_device, .serial = id.serial,
-                       .model = id.model, .soc_name = id.soc_name, .perf_cpus = (uint32_t)cpu_perf};
+                       .model = id.model, .soc_name = id.soc_name};
     memcpy(cfg.mac_en0, mac, 6);
     /* The other addresses the firmware hands the guest: distinct, stable, and the Wi-Fi one is what
        the legacy NAC signing path reads even when the guest uses Ethernet. */
@@ -979,7 +965,6 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
     hv_dt_fixup_set_display_identity(!c->omit_display_identity); /* the Mac's display identity switch */
     hv_dt_fixup_set_display_corner(c->display_corner); /* the device's screen corners */
-    hv_dt_fixup_set_cpu_clusters(ncpus, cpu_perf); /* P/E cluster split, when the host has fewer P cores than vCPUs */
     /* The tree's model identifier and product name become the same Mac the config region names;
        an app that asked for the device Henge runs on (reportHostIdentity) still wins. */
     const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;
@@ -1231,6 +1216,7 @@ void hv_vm_prepare_cpu_thread(void) {
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 }
 
+#if TARGET_OS_IPHONE
 /* How many performance cores the host device has: hw.perflevel0.physicalcpu on Apple Silicon
    (3 on a 9-core M4 iPad, 4 on the 10-core models, 4 on an M1/M2 iPad Pro). 3 if the sysctl
    cannot be read, which is the count this app's 3-CPU default was chosen for. */
@@ -1244,6 +1230,7 @@ static int hv_vm_perf_cores(void) {
     }
     return n;
 }
+#endif
 
 /* iOS parks lower-class threads on efficiency cores readily. With HV_QOS=ui (the default) the
    vCPUs up to the host's performance-core count ask for user interactive, which keeps them on

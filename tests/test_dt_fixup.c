@@ -1634,87 +1634,6 @@ static void test_growth_slack_starts_at_the_tree_end(void) {
     free(ram);
 }
 
-/* The vCPU cluster split: the firmware's flat CPU nodes gain Apple's cluster keys in place
-   (the generic frequency slots are renamed), reg's Aff1 marks the efficiency cluster, and
-   nothing grows. One shot: a later start with no setter leaves the tree flat. */
-static uint32_t cpu_node_off[4];
-static void build_adt_cpus(void) {
-    apos = 0;
-    memset(adt, 0, sizeof adt);
-    a_u32(1); /* root: model */
-    a_u32(1); /* one child: cpus */
-    a_prop("model", "VirtualMac2,1\0", 14);
-    a_u32(1); /* cpus: name */
-    a_u32(4);
-    a_prop("name", "cpus\0", 5);
-    for (uint32_t i = 0; i < 4; i++) {
-        char nm[8];
-        snprintf(nm, sizeof nm, "cpu%u", i);
-        cpu_node_off[i] = apos;
-        a_u32(7); /* name, device_type, state, reg, cpu-id, peripheral-frequency, memory-frequency */
-        a_u32(0);
-        a_prop("name", nm, (uint32_t)strlen(nm) + 1);
-        a_prop("device_type", "cpu\0", 4);
-        a_prop("state", i == 0 ? "running\0" : "waiting\0", 8);
-        a_prop_u32("reg", i);
-        a_prop_u32("cpu-id", i);
-        a_prop_u32("peripheral-frequency", 0x16e3600);
-        a_prop_u32("memory-frequency", 0x16e3600);
-    }
-}
-static const uint8_t *adt_node_prop(const uint8_t *node, const char *want) {
-    uint32_t np = le32t(node);
-    uint64_t off = 8;
-    for (uint32_t k = 0; k < np; k++) {
-        const char *nm = (const char *)(node + off);
-        uint32_t sz = le32t(node + off + 32) & 0x7fffffff;
-        if (!memcmp(nm, want, strlen(want) + 1)) return node + off;
-        off += 36 + ((sz + 3) & ~3u);
-    }
-    return NULL;
-}
-static void test_cpu_clusters(void) {
-    build_adt_cpus();
-    uint32_t before = apos;
-    hv_dt_fixup_set_cpu_clusters(4, 3);
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", NULL, NULL) == 1);
-    CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    hv_dt_fixup_poll();
-    CHECK(apos == before); /* in place: no growth, no slack needed */
-    for (uint32_t i = 0; i < 4; i++) {
-        const uint8_t *node = adt + cpu_node_off[i];
-        const uint8_t *reg = adt_node_prop(node, "reg");
-        const uint8_t *cid = adt_node_prop(node, "cpu-id");
-        const uint8_t *ct = adt_node_prop(node, "cluster-type");
-        const uint8_t *clid = adt_node_prop(node, "cluster-id");
-        CHECK(reg && le32t(reg + 36) == (i < 3 ? i : 0x103));
-        CHECK(cid && le32t(cid + 36) == i);
-        CHECK(ct && le32t(ct + 32) == 4 && le32t(ct + 36) == (i < 3 ? 'P' : 'E'));
-        CHECK(clid && le32t(clid + 36) == (i < 3 ? 0 : 1));
-        CHECK(adt_node_prop(node, "peripheral-frequency") == NULL);
-        CHECK(adt_node_prop(node, "memory-frequency") == NULL);
-    }
-    hv_dt_fixup_poll(); /* a second pass changes nothing */
-    CHECK(apos == before);
-    /* One shot: a later start with no setter leaves the tree flat. */
-    build_adt_cpus();
-    uint32_t before2 = apos;
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", NULL, NULL) == 1);
-    CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    hv_dt_fixup_poll();
-    const uint8_t *reg3 = adt_node_prop(adt + cpu_node_off[3], "reg");
-    CHECK(reg3 && le32t(reg3 + 36) == 3);
-    CHECK(adt_node_prop(adt + cpu_node_off[3], "cluster-type") == NULL);
-    CHECK(apos == before2);
-    /* No split when there are no more vCPUs than performance cores. */
-    build_adt_cpus();
-    hv_dt_fixup_set_cpu_clusters(3, 3);
-    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "MacBook Pro 14-inch", "Mac17,13", NULL, NULL) == 1);
-    CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    hv_dt_fixup_poll();
-    CHECK(adt_node_prop(adt + cpu_node_off[0], "cluster-type") == NULL);
-}
-
 int main(void) {
     test_identity_props();
     test_identity_short_serial();
@@ -1738,7 +1657,6 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
-    test_cpu_clusters();
     test_adt_display_identity();
     test_display_identity_values();
     test_rom_insert_final_only();
