@@ -214,9 +214,12 @@ buffer per command (one scratch buffer kept on the device, and a command whose
 source and destination do not overlap is encrypted/decrypted straight into the
 guest's destination).
 
-The translation-cache format is version 28: a DSB plan now carries the
-`HV_OP_BARRIER` helper record (op 14) where older files held the bare barrier
-word, so a version 27 file is refused whole and made again.
+The translation-cache format is version 29: the outlined shared thunks (`HV_OUTLINE`) have blocks
+branch to new chunk trampoline entries (their rel targets name the longer trampoline), a constant
+that fits one MOVZ/MOVN leaves the pool, IC IVAU reads the main RAM's code-page pointer from the
+HvCpu instead of a pool value, the group scan runs past in-block conditional branches and to the
+block limit, and superblocks go to the block limit, so a version 28 file is refused whole and
+made again.
 
 
 The out-of-line TLB-miss slow paths are shared: each memory access carries a two-word descriptor in the pool

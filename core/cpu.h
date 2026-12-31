@@ -203,6 +203,15 @@ typedef struct HvCpu {
        the plain barrier inline, nonzero takes the helper, which waits for the acknowledgements and drains
        the list (HV_OP_BARRIER). Never written by any other CPU. */
     uint64_t tlbi_pend;      /* 0x610 */
+    /* 0x618..: in the gap before the return tables. The main RAM's code-page map (IC IVAU's
+       code-page byte), and the shared thunk entry points translated code reaches through the
+       chunk's loaders (host/enter.S): a return's lookup, a call's return-table store, an
+       indirect branch's whole lookup, and the dispatcher exit whose guest PC is a site word. */
+    uint64_t main_codepages; /* 0x618: m->main_ram->code_pages */
+    uint64_t ret_thunk;      /* 0x620: hv_ret_thunk */
+    uint64_t call_thunk;     /* 0x628: hv_call_thunk */
+    uint64_t ijc0_thunk;     /* 0x630: hv_ijc0_thunk */
+    uint64_t exit_pc_thunk;  /* 0x638: hv_exit_pc_thunk */
     /* 0x1000: the return tables (HV_RET_BITS entries of {tag, host address} for each flags
        value), and 0x801000: the TLB. Both are fixed offsets from x28 that translated code
        reaches with one ADD #imm, LSL #12 (the constants the emitter builds must stay below
@@ -383,6 +392,11 @@ typedef struct HvCpu {
 #define HV_CPU_TLB_SMC_BASE 0x600 /* &pc_state->tlb_smc[0]: the code-page store island's SMC word pairs */
 #define HV_CPU_SMC_KEPT_BLOCK 0x608 /* the island's kept stores (hv_stats_total adds them to smc_kept) */
 #define HV_CPU_TLBI_PEND    0x610 /* nonzero: deferred TLBI acknowledgements to wait for before a DSB completes */
+#define HV_CPU_MAIN_CODEPAGES 0x618 /* main RAM's code-page map (IC IVAU's code-page byte) */
+#define HV_CPU_RET_THUNK    0x620 /* hv_ret_thunk: a return's lookup, shared */
+#define HV_CPU_CALL_THUNK   0x628 /* hv_call_thunk: a call's return-table store, shared */
+#define HV_CPU_IJC0_THUNK   0x630 /* hv_ijc0_thunk: an indirect branch's lookup (way 0 included), shared */
+#define HV_CPU_EXIT_PC_THUNK 0x638 /* hv_exit_pc_thunk: dispatcher exit with the PC in a site word */
 #define HV_CPU_CNTP_CTL    0x588
 #define HV_CPU_CNTP_CVAL   0x590
 
@@ -478,6 +492,11 @@ _Static_assert(HV_CPU_TLB % 4096 == 0, "TLB base is added to its table offset wi
 _Static_assert(offsetof(HvCpu, tlb_smc_base) == HV_CPU_TLB_SMC_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, smc_kept_block) == HV_CPU_SMC_KEPT_BLOCK, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlbi_pend) == HV_CPU_TLBI_PEND, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, main_codepages) == HV_CPU_MAIN_CODEPAGES, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ret_thunk) == HV_CPU_RET_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, call_thunk) == HV_CPU_CALL_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc0_thunk) == HV_CPU_IJC0_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, exit_pc_thunk) == HV_CPU_EXIT_PC_THUNK, "HvCpu layout");
 
 /* Why the last block returned to the dispatcher. */
 enum {

@@ -119,7 +119,12 @@ are linked at the same fixed addresses -- pass the per-block hash, the content l
 physical page, and the slide between two different kernels' anchors means nothing, so a Sonoma
 boot handed a Mac17,13 boot's file answered its plans and fetched abort at the other kernel's
 text. With the tag, the file is refused whole.
-The format is at version 28: a DSB's plan carries the `HV_OP_BARRIER` helper record (op 14) where
+The format is at version 29: the outlined shared thunks (`HV_OUTLINE`: a return, a call's
+return-table store, an indirect branch's lookup and the dispatcher exit branch to new chunk
+trampoline entries), one-word MOVZ/MOVN constants, the HvCpu code-page pointer for IC IVAU,
+groups past in-block conditional branches and superblocks to the block limit changed the emitted
+words and the rel targets, so a version 28 file is refused whole. The earlier version 28 had a
+DSB's plan carry the `HV_OP_BARRIER` helper record (op 14) where
 versions through 27 held the bare barrier word, since a DSB must wait for any deferred broadcast
 TLBI acknowledgement the CPU still owes (`docs/architecture.md`, `HV_TLBI_DEFER`). Version 27's
 entries carry a 24-bit fingerprint of the block's first words

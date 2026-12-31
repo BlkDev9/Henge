@@ -1055,10 +1055,14 @@ void hv_vm_destroy(void) {
     cache_available = 0;
     pthread_mutex_unlock(&cache_save_mu);
     stop_cache_saver();
+    /* Before the board unmaps the guest RAM: the placed-code image reads each block's page to check
+       it against the plan, so it cannot be written once vmapple_destroy has unmap'ed it. */
+    hv_machine_trans_cache_save(&m, m.trans_cache_path);
+    m.trans_cache_saved = 1;
     hv_vmapple_destroy(&board);
     hv_disk_close(&disk);
     hv_disk_close(&aux);
-    hv_machine_free(&m); /* writes the translation cache one last time */
+    hv_machine_free(&m); /* the cache was written above, with RAM still mapped */
     memset(cpus, 0, sizeof cpus);
     ncpus = 0;
     boot_args_offset = 0;

@@ -41,7 +41,7 @@
    guest's plan can pass the byte test for a block it was never made for. */
 
 #define HV_TRANS_CACHE_MAGIC   0x48565443u   /* "HVTC" */
-#define HV_TRANS_CACHE_VERSION 28u
+#define HV_TRANS_CACHE_VERSION 29u
 /* A site whose slot field is this is not a chainable exit: it is a page unit's direct branch (HV_UNIT),
    linking one block of a page unit to another by a plain B; placement's unit linker patches its word,
    and its cold fallback (which the emitted words carry) exits to the target if the link is never made.
@@ -126,8 +126,14 @@
    one-page anchored mapping at the same in-page offset.
    hv_translate_emitter_stamp
    (core/translate.c) is part of the fingerprint as well, so a change to the emitter refuses
-   the file even when nobody remembered this line. */
-#define HV_TRANS_CACHE_FORMAT  "henge-trans-28"
+   the file even when nobody remembered this line. Version 29 follows the outlined shared thunks
+   (HV_OUTLINE: a return, a call's return-table store, an indirect branch's lookup and the
+   dispatcher exit now branch to per-chunk loaders of new chunk trampoline entries, whose rel
+   targets name the longer trampoline), the one-word MOVZ/MOVN for constants that fit one
+   (put_lit_kind), the HvCpu code-page pointer in place of an IC IVAU pool value, the group scan
+   going on past conditional branches and to the block limit, and the longer superblocks: a
+   version 28 plan's words and rel targets would not run or would name the old trampoline words. */
+#define HV_TRANS_CACHE_FORMAT  "henge-trans-29"
 
 /* The spill file's own magic and version: it holds the same plan blobs, in a different container.
    Version 3 is the bump that follows the record's own sum: a record written in pages the kernel wrote back in

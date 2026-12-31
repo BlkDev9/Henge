@@ -30,6 +30,10 @@ extern void hv_ijc_thunk(void);
 extern void hv_ijc_exit_thunk(void);
 extern void hv_ijc_raw_thunk(void);
 extern void hv_xjump_thunk(void);
+extern void hv_ret_thunk(void);
+extern void hv_call_thunk(void);
+extern void hv_ijc0_thunk(void);
+extern void hv_exit_pc_thunk(void);
 
 static int init_rest(HvMachine *m);
 static void page_async_start(HvMachine *m);
@@ -37,7 +41,7 @@ static void page_async_start(HvMachine *m);
 int hv_knob[HV_K_COUNT];
 /* HV_SYNC_BOOST: hv_cpu_sync's nudge, declared here for knobs_init (its helpers sit below). */
 static int sync_boost_on;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT", "HV_AOT", "HV_ASYNC", "HV_TLBI_DEFER", "HV_JIT_IMAGE", "HV_EVICT_INC"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_SMC_FINE", "HV_REVIVE", "HV_EVICT_OWN", "HV_VTDEC", "HV_ANCHORS", "HV_PRECACHE", "HV_SMC_ISLAND", "HV_UNIT", "HV_AOT", "HV_ASYNC", "HV_TLBI_DEFER", "HV_JIT_IMAGE", "HV_EVICT_INC", "HV_OUTLINE"};
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
@@ -78,6 +82,14 @@ static void knobs_init(void) {
         turn mid-boot, and the flat scan stays for a segment whose list could not grow. Off unless
         asked in the core build (the tests drive both), on in the app's Engine settings. */
     if (!getenv("HV_EVICT_INC")) hv_knob[HV_K_EVICTINC] = 0;
+    /* HV_OUTLINE (15 unless asked; a mask: 1 returns, 2 calls, 4 indirect branches, 8 dispatcher
+       exits; 0 turns them all off): the emitter's hot sequences that every block of a kind
+       carries -- a return's lookup, a call's return-table store, an indirect branch's lookup and
+       the dispatcher exit's PC -- branch to shared thunks in host/enter.S through the block's
+       chunk loader instead of carrying their own copy of the words. The emitted words change
+       (smaller blocks), so it is in knob_affects_cache; the tests and the bench run with parts
+       off to price the hop of each against the density win. */
+    if (!getenv("HV_OUTLINE")) hv_knob[HV_K_OUTLINE] = 15;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
     /* HV_SWITCH_FLUSH=2 (the checked skip): a local TLBI VMALLE1 within 20 us of a TTBR0 change is left out, one
        skip in 128 verified first with hv_tlb_check_all and the flush done if anything it kept no longer matches.
@@ -128,6 +140,7 @@ static int knob_affects_cache(int k) {
     case HV_K_PREDSTAT:
     case HV_K_HOIST:
     case HV_K_SMCISLAND:
+    case HV_K_OUTLINE:
         return 1;
     default:
         return 0;
@@ -1438,11 +1451,13 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path) {
 void hv_machine_free(HvMachine *m) {
     page_async_stop(m); /* before anything the worker touches is freed: the JIT region, RAM, the cache */
     /* The persistent translation cache and the placed-code image (HV_JIT_IMAGE) are read out of the
-       JIT region, the block table and the translation cache; write them before any of those is
-       torn down. Saving after hv_jit_region_close left hv_jit_image_save with a zeroed region
-       (no base, no capacity) and every shutdown logged "jit image: not written", so no boot ever
-       had an image to restore. The cache's own free stays at the end, after the write. */
-    hv_machine_trans_cache_save(m, m->trans_cache_path);
+       JIT region, the block table, the translation cache and the guest RAM the image hashes; write
+       them before any of those is torn down. Saving after hv_jit_region_close left hv_jit_image_save
+       with a zeroed region (no base, no capacity) and every shutdown logged "jit image: not written",
+       so no boot ever had an image to restore. host/vm.c saves them before the board unmaps the guest
+       RAM (the image would fault on an unmapped page); the cache's own free stays at the end, after
+       the write. */
+    if (!m->trans_cache_saved) hv_machine_trans_cache_save(m, m->trans_cache_path);
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
@@ -1533,6 +1548,7 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
             c->main_host = (uint64_t)(uintptr_t)r->host;
             c->main_pa = r->pa;
             c->main_size = r->size;
+            c->main_codepages = (uint64_t)(uintptr_t)r->code_pages;
         }
     }
     r->page_gen = calloc(pages, sizeof *r->page_gen);
@@ -2085,8 +2101,9 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
         cpu->main_host = (uint64_t)(uintptr_t)m->main_ram->host;
         cpu->main_pa = m->main_ram->pa;
         cpu->main_size = m->main_ram->size;
+        cpu->main_codepages = (uint64_t)(uintptr_t)m->main_ram->code_pages;
     } else {
-        cpu->main_host = cpu->main_pa = cpu->main_size = 0;
+        cpu->main_host = cpu->main_pa = cpu->main_size = cpu->main_codepages = 0;
     }
     for (int t = 0; t < HV_IJC_TABLES; t++) cpu->ijc_tab[t] = (uint64_t)(uintptr_t)(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
     hv_ret_clear(cpu);
@@ -2103,6 +2120,10 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->ijc_exit_thunk = (uint64_t)hv_ijc_exit_thunk;
     cpu->ijc_raw_thunk = (uint64_t)hv_ijc_raw_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->ret_thunk = (uint64_t)hv_ret_thunk;
+    cpu->call_thunk = (uint64_t)hv_call_thunk;
+    cpu->ijc0_thunk = (uint64_t)hv_ijc0_thunk;
+    cpu->exit_pc_thunk = (uint64_t)hv_exit_pc_thunk;
     cpu->el = 1;
     cpu->spsel = 1;
     cpu->daif = HV_PSTATE_DAIF;

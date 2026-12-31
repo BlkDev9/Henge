@@ -6,6 +6,58 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Emitted code is smaller: shared thunks for the hot sequences, word-sized constants, wider groups, and a density harness that sees the real cross-page exits
+- **`HV_OUTLINE` (mask, default 15, in the Translation section): the four hot sequences every
+  block of a kind carried now branch to shared thunks at the start of its 1 MB chunk.**
+  `put_return` (14 -> 4 words a return: `adr x7,=site` + `b TRAMP_RET`), `put_call`'s
+  return-table store (10 -> 4 hot words a call: `adr`/`ldr` + `adr x15,continuation` + `bl
+  TRAMP_CALL`; H stays the following exit's B, so the RAS pairs as before), `put_ijc_jump_reg`'s
+  BR/BLR lookup, way 0 included (23-26 -> 4-5 words), and `put_exit`/`put_exit_to`'s dispatcher PC
+  (6 -> 5 words; the PC is a `POD_PC48` site word). New thunks `hv_ret_thunk`, `hv_call_thunk`,
+  `hv_ijc0_thunk` and `hv_exit_pc_thunk` in `host/enter.S`; new HvCpu fields in the free 0x618-0x1000
+  gap (`main_codepages` 0x618, `ret_thunk` 0x620, `call_thunk` 0x628, `ijc0_thunk` 0x630,
+  `exit_pc_thunk` 0x638; no existing offset or `sizeof(HvCpu)` moves); `chunk_tramp` grows 20 -> 28
+  words (`CHUNK_TRAMP_WORDS`, `TRAMP_RET`/`TRAMP_CALL`/`TRAMP_IJC0`/`TRAMP_EXIT_PC` appended after
+  the existing loaders so their offsets stay). HV_OUTLINE is in `knob_affects_cache`; 0 restores
+  every inline form, and the app's Translation settings gained the switch.
+- **Density harness (`tests/density.c`) now measures a boot's emission.** It gives the emitter a
+  CPU thread (`hv_self`) with the section's pages in its TLB, so `cross_addend` answers and a
+  cross-page exit is the chained form (exec-tag check, slot, stub) a boot emits, not the slot-less
+  4-word xjump the old harness saw with `hv_self` NULL; `HV_DENSITY_EL1=1` runs the code as EL1
+  (the kernel/shared-cache pinned tier), `HV_DENSITY_UNIT=1` sets a unit start map (the page-unit
+  pass's unit links), `HV_DENSITY_NOXCHAIN=1` keeps the old shape for comparison. Old shape was
+  7.80 words/guest instruction where the real shape is 8.49.
+- **Other emitted-word savings.** `put_lit_kind` builds a `POD_FIXED` constant that fits one
+  MOVZ/MOVN in the register (1 word) instead of a pool entry (LDR + 2 pool words) - safe to record
+  since POD_FIXED never slides; `translate_ic_ivau` reads `ram->host`/`ram->code_pages` from
+  `HV_CPU_MAIN_HOST`/`HV_CPU_MAIN_CODEPAGES` instead of pool values; `u_live` (a group's addend
+  kept in x15) is carried across plain copies, NOP/BTI hints and prefetches that leave host x15
+  alone; `plan_groups` goes on past in-block conditional branches (a branch leaves every GPR as it
+  was; superblocks continue past it) and `GROUP_INSNS`/`MAX_GROUPS` were 48/8 -> 128/16 (the block
+  limit); `go_on`'s superblock cap 48 -> 128. `tests/density.c` with `HV_SUPERBLOCKS=1 HV_GROUPS=1`
+  on dyld/ls/zsh: **8.49 -> 7.08 words per guest instruction** (hot 4.36 -> 3.51, cold 2.71 ->
+  2.38, pool 1.42 -> 1.19; 7.69 with `HV_OUTLINE=0`); EL1 8.47 -> 7.06, with the unit map 8.82 ->
+  7.38, old xjump shape 7.80 -> 6.39. The literal-pool entry is untouched.
+- **Cost of the outline, priced by `build/test_bench`:** bench_mem and bench_loop unchanged;
+  bench_calls' JIT time 0.50-0.55 -> 0.62-0.75 ms and bench_dispatch's 0.52-0.56 -> 0.68-0.72 ms
+  with the mask at 15 (each part alone costs its own share: 2 call 0.62, 4 indirect 0.70, 1 return
+  0.62). Set `HV_OUTLINE=0` (or the app switch) for the old timings; the density win is the trade.
+- **The placed-code image accepts a block whose cold part is the pool alone** (`core/jit_image.c`:
+  a non-flat block with `pool_at` 0, e.g. an outlined return's block, was skipped at capture and
+  refused at restore; both checks now allow it, and the pool's ring check covers it). New JIT image
+  version 2 and translation-cache format 29 (`henge-trans-29`, `core/trans_cache.h`).
+  `tests/test_jit.c`'s plain-pool check accepts the outlined call's packed `HV_TC_POOL_PC48`
+  return address as well as the inline `HV_TC_POOL_PC`.
+- Verified on the build Mac: `test_classify`, `test_jit_region`, `test_operands`, `test_jit`,
+  `test_mem`, `test_mmu`, `test_exc`, `test_workload`, `test_boot27`, `test_dt_fixup`,
+  `test_shutdown`, `test_pvg_surface`, `test_serial`, `test_platform`, `test_trans_cache`,
+  `test_legacy_vmm`, `test_aux_nvram`, `test_vtdec`, `test_proc_scan`, `test_aot`, `test_jit_image`,
+  `test_code_hash`, `test_net_wait`, `test_share` all pass with the default knobs, and `test_jit`,
+  `test_mem`, `test_exc`, `test_aot`, `test_jit_image` under `HV_K2=1`, `HV_NO_RAS=1`,
+  `HV_GROUPS=1`, `HV_HOIST_CHECK=0`, `HV_SMC_ISLAND=0`, `HV_K_TEST3=1` and `HV_OUTLINE=0`.
+  (`test_jit`'s page-unit case under `HV_SUPERBLOCKS=1` or `HV_UNIT=1` and its replay cases under
+  `HV_MOVIMM=1` fail identically on unmodified HEAD; not from this change.) Not booted in a guest.
+
 ### The checked skip of the guest's post-switch flush recognises more of xnu's switch flushes
 - `HV_SWITCH_FLUSH=3`'s late-match window ran from the first 4 PCs the table had ever filled
   (four early-boot PCs that never recur), so every later post-switch `TLBI VMALLE1` still emptied

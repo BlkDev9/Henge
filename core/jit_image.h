@@ -41,7 +41,7 @@ struct HvMachine;
    HV_JIT_IMAGE_MB (512). */
 
 #define HV_JIT_IMAGE_MAGIC   0x494a4748u /* "HGJI" */
-#define HV_JIT_IMAGE_VERSION 1u
+#define HV_JIT_IMAGE_VERSION 2u /* 2: the chunk trampoline grew (HV_OUTLINE's loaders) and the emitted words changed */
 
 /* Write the image beside the translation cache at `path` (as `<path>.jit`). Called after the
    cache's own dump; safe while the guest runs. Returns 0 when a file was written. */

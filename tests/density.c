@@ -1,7 +1,12 @@
 /* Translated-code density on real compiled code: translates every block of an arm64 Mach-O's
-   __TEXT,__text (as EL0 user code, guest VA = file VA) and reports host words per guest
-   instruction, hot / cold / pool, and inline words by instruction kind. Nothing runs.
-   Usage: build/density <mach-o> [more...]. Env knobs (HV_*) apply as in hengevm. */
+   __TEXT,__text (as EL0 user code by default, EL1 with HV_DENSITY_EL1) and reports host words per
+   guest instruction, hot / cold / pool, and inline words by instruction kind. Nothing runs.
+   Usage: build/density <mach-o> [more...]. Env knobs (HV_*) apply as in hengevm.
+   The emitter sees a CPU thread (hv_self) whose TLB maps the page being translated, as a boot's
+   does, so a cross-page exit is the chained form the real translator emits (baked exec-tag check,
+   slot and stub) instead of the slot-less xjump the harness used to measure with hv_self NULL.
+   HV_DENSITY_NOXCHAIN leaves hv_self NULL for the old shape; HV_DENSITY_UNIT sets a unit start map
+   that marks every instruction a start, the page-unit pass's unit-link exits (HV_UNIT=1). */
 #include <fcntl.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
@@ -34,6 +39,19 @@ static const uint8_t *arm64_slice(const uint8_t *p, size_t n) {
     return NULL;
 }
 
+/* Map a section's pages in the harness CPU's TLB for the tables a block of `flags` reads:
+   cross_addend() (core/translate.c) then answers as it does on a running boot, where a block's own
+   code pages are mapped. The addend is the harness's own (it names no host memory). */
+static void map_section(HvCpu *cpu, uint64_t va, uint64_t bytes, uint32_t flags) {
+    const uint64_t page = 1ull << HV_TLB_PAGE_BITS;
+    int table = !(flags & HV_BLOCK_EL1) ? 0 : (flags & HV_BLOCK_PAN) ? 2 : 1;
+    for (uint64_t p = va & ~(page - 1); p < va + bytes; p += page) {
+        HvTlbEntry *t = hv_tlb_ent(cpu, (uint32_t)((p >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1)), table);
+        t->addend = 0x4000000000ll;
+        t->exec_tag = hv_exec_key(p, t->addend);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <arm64 mach-o>...\n", argv[0]);
@@ -43,6 +61,17 @@ int main(int argc, char **argv) {
     if (hv_machine_init(&m, 64 << 20) != 0) return 1;
     m.chain = 1;
     m.stats_interval = 1; /* collect words by part and by kind */
+    static HvCpu cpu;      /* the translating thread's CPU (hv_self) and its TLB */
+    uint32_t flags = getenv("HV_DENSITY_EL1") ? HV_BLOCK_EL1 : 0;
+    if (getenv("HV_DENSITY_NOXCHAIN") == NULL) {
+        cpu.m = &m;
+        hv_self = &cpu;
+    }
+    static uint8_t unit_map[(1u << (HV_TLB_PAGE_BITS - 2)) / 8];
+    if (getenv("HV_DENSITY_UNIT")) {
+        memset(unit_map, 0xff, sizeof unit_map);
+        hv_translate_unit_context(unit_map);
+    }
     uint64_t insns = 0, blocks = 0, failed = 0;
     for (int a = 1; a < argc; a++) {
         int fd = open(argv[a], O_RDONLY);
@@ -62,12 +91,13 @@ int main(int argc, char **argv) {
                 const uint32_t *code = (const uint32_t *)(mh + sec[s].offset);
                 uint64_t va = sec[s].addr, n = sec[s].size / 4;
                 printf("%s: __text %llu instructions at %llx\n", argv[a], (unsigned long long)n, (unsigned long long)va);
+                if (hv_self) map_section(&cpu, va, n * 4, flags);
                 for (uint64_t i = 0; i < n;) {
                     uint64_t pc = va + 4 * i;
                     uint64_t page_end = (pc | ((1ull << HV_TLB_PAGE_BITS) - 1)) + 1;
                     uint32_t avail = (uint32_t)((page_end - pc) / 4);
                     if (avail > n - i) avail = (uint32_t)(n - i);
-                    HvBlock b = {.va = pc, .pa = pc, .flags = 0};
+                    HvBlock b = {.va = pc, .pa = pc, .flags = (uint16_t)flags};
                     m.nslots = 0; /* never placed: reuse the chain slots */
                     if (hv_translate_emit(&m, &b, code + i, avail) != 0 || !b.ninsns) {
                         failed++;

@@ -32,7 +32,7 @@
 #define WORDS_PER_INSN_MAX 96 /* stop the block before the buffer could overflow */
 #define MAX_RELS 8192
 #define JIT_CHUNK_WORDS (256u * 1024) /* 1 MB: CBZ, B.cond and LDR (literal) reach both ways from anywhere in it */
-#define CHUNK_TRAMP_WORDS 20u /* shared loaders at the start of every 1 MB chunk (see chunk_tramp) */
+#define CHUNK_TRAMP_WORDS 28u /* shared loaders at the start of every 1 MB chunk (see chunk_tramp) */
 
 enum { FIX_LDR, FIX_ADR };
 /* A cross-part branch's record (HvTransCacheRel.from_cold): which part its branch is in and
@@ -41,8 +41,12 @@ enum { FIX_LDR, FIX_ADR };
 enum {
     REL_HOT_TO_COLD = 0, REL_COLD_TO_HOT = 1, REL_POOL_PATCH = 2, REL_TRAMP_COLD = 3, REL_TRAMP_HOT = 4,
     TRAMP_CHAIN = 0, TRAMP_MEMSLOW = 6, TRAMP_HELPER = 8, TRAMP_IJC_MISS = 10, TRAMP_IJC_EXIT = 12,
-    TRAMP_XJUMP = 14, TRAMP_IJC_RAW = 16, TRAMP_EXIT = 18,
+    TRAMP_XJUMP = 14, TRAMP_IJC_RAW = 16, TRAMP_EXIT = 18, TRAMP_RET = 20, TRAMP_CALL = 22, TRAMP_IJC0 = 24,
+    TRAMP_EXIT_PC = 26,
 };
+/* HV_OUTLINE's parts (the knob is a mask, 0 turns them all off): which of the hot sequences every
+   block of a kind carries branch to a shared thunk instead of carrying their own copy. */
+enum { OUT_RET = 1, OUT_CALL = 2, OUT_IJC = 4, OUT_EXIT = 8 };
 
 typedef struct {
     uint32_t at, kind, idx;
@@ -86,10 +90,10 @@ typedef struct {
    retries the check; a permanent miss (cross-page, fault, device) leaves to the
    dispatcher at the group's first access, which translates one plain block
    without groups. See plan_groups. */
-#define MAX_GROUPS 8
+#define MAX_GROUPS 16
 #define GROUP_SLOTS 4
 #define GROUP_SPAN 4096   /* bytes one group may cover */
-#define GROUP_INSNS 48    /* and instructions */
+#define GROUP_INSNS 128   /* and instructions (the block limit) */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
     uint8_t store, base, slot, live, consecutive;
@@ -373,6 +377,11 @@ static int fits48(uint64_t v) {
 
 static void put_lit_kind(Emit *e, int reg, uint64_t value, uint8_t kind) {
     if (hv_knob[HV_K_MOVIMM] && put_mov_imm(e, reg, value, 3)) return;
+    /* A constant that never moves and fits one MOVZ/MOVN is one word inline where the pool would
+       cost its entry (two words) plus an LDR: smaller, and safe to record (POD_FIXED never
+       slides). Only POD_FIXED: a PC-built address or a host pointer must stay in the pool for the
+       cache to move it. */
+    if (kind == POD_FIXED && put_mov_imm(e, reg, value, 1)) return;
     if (e->npool >= MAX_LITS) { /* pool full: build the constant in the register (and the block is not cached: nothing to slide) */
         put_mov_imm(e, reg, value, 4);
         e->nocache = 1;
@@ -475,8 +484,19 @@ static void put_ijc_jump_reg(Emit *e, int check, int src) {
         add_tramp_rel(e, at, TRAMP_EXIT);
         return;
     }
-    int p0 = e->in_cold;
     uint32_t info = put_site_data(e, e->flags, e->cur_pc);
+    if ((hv_knob[HV_K_OUTLINE] & OUT_IJC)) {
+        /* The whole lookup (exit_req test, way 0 and the rest) is the shared hv_ijc0_thunk: the
+           block carries the target in x15, the site word's address in x7 and one B. */
+        if (src != 15) put(e, MOV_X(15, src));
+        put_adr_pool(e, 7, info);
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_IJC0);
+        (void)check; /* the shared thunk tests exit_req itself */
+        return;
+    }
+    int p0 = e->in_cold;
     uint32_t to_exit = 0;
     if (check) {
         put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
@@ -575,6 +595,15 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
 /* Leave the block with pc = target. */
 static void put_exit(Emit *e, uint64_t target) {
     put(e, STP_X(0, 1, 28, 0));
+    if ((hv_knob[HV_K_OUTLINE] & OUT_EXIT) && fits48(target)) {
+        /* The PC is a site word the shared exit loader stores before it takes the exit routine. */
+        uint32_t info = put_site_data(e, 0, target);
+        put_adr_pool(e, 7, info);
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_EXIT_PC);
+        return;
+    }
     put_lit(e, 0, target);
     put(e, STR_X(0, 28, HV_CPU_PC));
     uint32_t at = e->n;
@@ -934,11 +963,13 @@ static uint32_t slot_of(int reg) {
 
 /* ---- instruction groups ---- */
 
-static void translate_copy(Emit *e, uint32_t insn) {
+/* Returns 1 if it emitted a scratch register's rewrite (so host x15 may have been used), 0 when
+   the instruction was copied as it is (no guest register the translator keeps elsewhere). */
+static int translate_copy(Emit *e, uint32_t insn) {
     uint32_t fields = hv_gpr_fields(insn);
     if (!fields) {
         put(e, insn);
-        return;
+        return 0;
     }
     int stolen[4] = {-1, -1, -1, -1}; /* per field: the guest register to rename, or -1 */
     uint32_t used = 0;
@@ -954,7 +985,7 @@ static void translate_copy(Emit *e, uint32_t insn) {
     }
     if (!any) {
         put(e, insn);
-        return;
+        return 0;
     }
     /* One scratch per distinct stolen register; x6, x7 and x15 use their own host register. */
     int guest_of[4] = {-1, -1, -1, -1}, scratch_of[4];
@@ -1000,6 +1031,7 @@ static void translate_copy(Emit *e, uint32_t insn) {
         put(e, STR_X(scratch_of[k], 28, slot_of(stolen[0])));
     }
     unspill(e, regs, n);
+    return 1;
 }
 
 /* Write a translation-time value to guest register rd (31 is XZR here). `kind` is what the value
@@ -1075,9 +1107,9 @@ static int superblocks(void) {
 }
 
 /* The block may go on past a conditional branch at pc: the next instruction is
-   in the same page and the block is not long already. */
+   in the same page and the block is not at its length limit. */
 static int go_on(Emit *e, uint64_t pc) {
-    return ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page && e->cur_i + 1 < 48;
+    return ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page && e->cur_i + 1 < HV_MAX_BLOCK_INSNS;
 }
 
 /* Calls and returns the way the host's CPU can predict them. It keeps a stack of return
@@ -1115,6 +1147,25 @@ static int use_ras(const Emit *e) {
 }
 
 static void put_call(Emit *e, uint64_t ret, int x15_live) {
+    if ((hv_knob[HV_K_OUTLINE] & OUT_CALL) && !x15_live && fits48(ret) && e->npool + 1 <= MAX_LITS && e->nfix < MAX_FIXES) {
+        /* The return-table store is the shared hv_call_thunk: the block carries the guest return
+           address and its flags in a POD_PC48 word (x7) and the continuation's address (x15), and
+           the bl's return address is H, the ret-exit B put_branch_exit writes next. */
+        uint32_t info = e->npool;
+        e->pool[info] = (ret & 0xffffffffffffull) | (uint64_t)(e->flags & 0x3f) << 48;
+        e->pkind[info] = POD_PC48;
+        e->npool++;
+        put_adr_pool(e, 7, info);             /* adr x7, =data */
+        put(e, LDR_X(7, 7, 0));               /* ldr x7, [x7] */
+        uint32_t to_cont = e->n;
+        put(e, 0x1000000fu);                  /* adr x15, continuation (patched below) */
+        uint32_t at = e->n;
+        put(e, 0x94000000u);                  /* bl <chunk call loader>: patched by placement */
+        add_tramp_rel(e, at, TRAMP_CALL);
+        put_branch_exit(e, ret, 1);
+        patch_branch(&e->w[to_cont], (int64_t)e->n - to_cont);
+        return;
+    }
     uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
     uint32_t to_l = e->n;
     put(e, 0x94000000u); /* bl L */
@@ -1149,6 +1200,16 @@ static void put_call(Emit *e, uint64_t ret, int x15_live) {
    saved in HvCpu. This used to inline a second full indirect-branch cache lookup and its miss path in
    every RET block. */
 static void put_return(Emit *e) {
+    if ((hv_knob[HV_K_OUTLINE] & OUT_RET)) {
+        /* The whole lookup is the shared hv_ret_thunk (x7 = the site word, x30 = the guest LR);
+           its miss path is the same raw-VA return lookup that follows inline. */
+        uint32_t info = put_site_data(e, e->flags, e->cur_pc);
+        put_adr_pool(e, 7, info);
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_RET);
+        return;
+    }
     uint32_t tab = HV_CPU_RET_TAB + (e->flags & (HV_IJC_TABLES - 1)) * HV_RET_TAB_BYTES;
     put(e, 0x91400000u | (tab >> 12) << 10 | 28 << 5 | 7);                /* add x7, x28, #tab, lsl #12 (parallel with ubfx) */
     put(e, UBFM_X(6, 30, 2, 2 + HV_RET_BITS - 1));                        /* ubfx x6, x30, #2, #bits */
@@ -1184,6 +1245,14 @@ static int hoist_check(Emit *e, uint64_t target, uint64_t pc) {
 
 static void put_exit_to(Emit *e, uint64_t va) { /* to the dispatcher at va, guest x0/x1 kept */
     put(e, STP_X(0, 1, 28, 0));
+    if ((hv_knob[HV_K_OUTLINE] & OUT_EXIT) && fits48(va)) {
+        uint32_t info = put_site_data(e, 0, va);
+        put_adr_pool(e, 7, info);
+        uint32_t at = e->n;
+        put(e, B_OP);
+        add_tramp_rel(e, at, TRAMP_EXIT_PC);
+        return;
+    }
     put_lit(e, 0, va);
     put(e, STR_X(0, 28, HV_CPU_PC));
     uint32_t at = e->n;
@@ -1793,14 +1862,14 @@ static void translate_ic_ivau(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t o1 = e->nool - 1;
     put(e, LDR_X(U, T, tlb + offsetof(HvTlbEntry, addend)));
     put(e, ADD_LSL(A, A, U, 0));                                   /* host address */
-    put_lit_ptr(e, U, (uint64_t)(uintptr_t)ram->host);
+    put(e, LDR_X(U, 28, HV_CPU_MAIN_HOST));
     put(e, SUB_X(A, A, U));
     put(e, UBFM_X(A, A, HV_TLB_PAGE_BITS, 63));                    /* page index in the main RAM */
     put(e, UBFM_X(U, A, ram->pages_log2, 63));
     put(e, CBNZ_X(U));                                             /* not in it */
     put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}});
     uint32_t o2 = e->nool - 1;
-    put_lit_ptr(e, U, (uint64_t)(uintptr_t)ram->code_pages);
+    put(e, LDR_X(U, 28, HV_CPU_MAIN_CODEPAGES));
     put(e, 0x38606800u | (uint32_t)A << 16 | (uint32_t)U << 5 | (uint32_t)U); /* ldrb wU, [xU, xA] */
     put(e, CBNZ_X(U) & ~(1u << 31));                               /* cbnz wU: code there */
     put_ool(e, (Ool){.kind = OOL_SYS, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U}});
@@ -2598,8 +2667,11 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     }
     switch (kind) {
     case HV_INSN_COPY:
-        if (insn == 0xd503201fu || (insn & 0xfffffc1fu) == 0xd503241fu) return 0; /* NOP, BTI: no state */
-        translate_copy(e, insn);
+        if (insn == 0xd503201fu || (insn & 0xfffffc1fu) == 0xd503241fu) { /* NOP, BTI: no state */
+            e->u_live = e->u_prev; /* emits nothing: host x15 still holds the group's addend */
+            return 0;
+        }
+        if (!translate_copy(e, insn)) e->u_live = e->u_prev; /* a plain copy leaves host x15 alone */
         return 0;
     case HV_INSN_PCREL:
         translate_pcrel(e, insn, pc);
@@ -2613,6 +2685,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         translate_pac(e, insn);
         return 0;
     case HV_INSN_PREFETCH:
+        e->u_live = e->u_prev; /* emits nothing */
         return 0;
     case HV_INSN_LOAD_LITERAL:
     case HV_INSN_MEMORY:
@@ -3090,6 +3163,15 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             continue;
         }
         if (kind == HV_INSN_PREFETCH) continue;
+        if (kind == HV_INSN_BRANCH) {
+            /* A conditional branch leaves every GPR as it was, and superblocks go on past it
+               (go_on): the group keeps going. An unconditional branch, call or return ends the
+               block, and nothing after it is translated anyway. */
+            int cond = ((insn & 0xff000000u) == 0x54000000u && (insn & 0xfu) < 14) ||
+                       (insn & 0x7e000000u) == 0x34000000u || (insn & 0x7e000000u) == 0x36000000u;
+            if (cond) continue;
+            break;
+        }
         if (kind != HV_INSN_MEMORY) break;
         HvMemOp op;
         if (hv_mem_decode(insn, &op) != 0) break;
@@ -3349,6 +3431,14 @@ static const uint32_t chunk_tramp[CHUNK_TRAMP_WORDS] = {
     LDR_X(6, 28, HV_CPU_IJC_RAW_THUNK), BR_X(6),
     /* TRAMP_EXIT: back to the dispatcher (x0 = pc) */
     LDR_X(1, 28, HV_CPU_EXIT), BR_X(1),
+    /* TRAMP_RET: a return's lookup (x7 = site word, x30 = guest LR) */
+    LDR_X(15, 28, HV_CPU_RET_THUNK), BR_X(15),
+    /* TRAMP_CALL: a call's return-table store (x7 = data, x15 = continuation, x30 = H) */
+    LDR_X(6, 28, HV_CPU_CALL_THUNK), BR_X(6),
+    /* TRAMP_IJC0: an indirect branch's lookup, way 0 included (x7 = site word's address, x15 = target VA) */
+    LDR_X(6, 28, HV_CPU_IJC0_THUNK), BR_X(6),
+    /* TRAMP_EXIT_PC: the dispatcher with the PC in a site word (x7 = its address) */
+    LDR_X(15, 28, HV_CPU_EXIT_PC_THUNK), BR_X(15),
 };
 static __thread struct {
     HvMachine *m;

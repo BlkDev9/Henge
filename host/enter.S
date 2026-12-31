@@ -37,6 +37,7 @@
 #define CPU_IJC_THUNK 0x430
 #define CPU_IJC_SALT 0x3d8
 #define CPU_IJC_TAB 0x440
+#define CPU_RET_SALT 0x500
 #define CPU_MISS_SITE 0x3e8
 #define CPU_SLOTS_BASE 0x598
 #define CPU_TARGETS_BASE 0x5a0
@@ -66,6 +67,10 @@
     .globl _hv_ijc_exit_thunk
     .globl _hv_ijc_raw_thunk
     .globl _hv_xjump_thunk
+    .globl _hv_ret_thunk
+    .globl _hv_call_thunk
+    .globl _hv_ijc0_thunk
+    .globl _hv_exit_pc_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
     .globl _hv_gic_fast_entry
@@ -681,6 +686,117 @@ _hv_xjump_thunk:
     asr x0, x0, #16
     str x0, [x28, #CPU_PC]
     str xzr, [x28, #CPU_MISS_SITE]
+    ldr x1, [x28, #CPU_EXIT]
+    br x1
+
+// hv_ret_thunk: a return's lookup, shared by every block that returns (put_return's outlined
+// form, HV_OUTLINE). x7 is the site's packed {flags: top 16 bits, pc: low 48} pool word, x30 the
+// guest's LR (the return target VA), x28 the CPU. A hit takes the return table's host address and
+// does the guest's RET as a host RET to it (the caller's BL left that address on the return-address
+// stack) with guest x30 untouched; a miss tails into the raw-VA lookup with x15 = the target VA.
+// No instruction before the miss branch writes NZCV: the guest's flags are live in the host
+// register at a return.
+    .p2align 2
+_hv_ret_thunk:
+    str x7, [x28, #0x130]        // spill[3]: the site word (free at a block's end)
+    ldr x15, [x7]
+    lsr x15, x15, #48            // flags
+    and x6, x15, #15
+    add x6, x28, x6, lsl #19     // + table * HV_RET_TAB_BYTES (512 KB)
+    add x6, x6, #1, lsl #12      // + HV_CPU_RET_TAB (0x1000)
+    ubfx x7, x30, #2, #15        // the entry index (HV_RET_BITS)
+    add x6, x6, x7, lsl #4
+    and x15, x15, #1
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_RET_SALT]
+    eor x15, x15, x30            // the tag: salt ^ VA
+    ldr x7, [x6]
+    eor x7, x7, x15
+    cbnz x7, Lret_miss
+    ldr x6, [x6, #8]
+    ret x6
+Lret_miss:
+    ldr x7, [x28, #0x130]
+    mov x15, x30
+    b _hv_ijc_raw_thunk
+
+// hv_call_thunk: a call's return-table store, shared (put_call's outlined form). The block does
+// adr x7,=data; ldr x7,[x7]; adr x15,continuation; bl <chunk call loader>. The BL's return address
+// (x30) is H, the block's ret-exit word: the return table maps the guest return address to it and
+// the CPU's RAS keeps it. The data word holds the guest return address (low 48 bits) and the
+// block's flags (bits 48..53). The thunk stores {salt ^ VA, H} in this flags value's return table,
+// makes guest x30 the return address, and branches to the continuation with guest x0..x5 and the
+// NZCV untouched.
+    .p2align 2
+_hv_call_thunk:
+    str x30, [x28, #0x128]       // H (spill[2]: free at a block's end)
+    str x15, [x28, #0x130]       // the continuation
+    lsr x15, x7, #48             // flags
+    and x6, x15, #15
+    add x6, x28, x6, lsl #19
+    add x6, x6, #1, lsl #12
+    and x15, x15, #1
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_RET_SALT]
+    lsl x7, x7, #16
+    asr x7, x7, #16              // the guest return address
+    eor x15, x15, x7             // the tag
+    ubfx x30, x7, #2, #15
+    add x6, x6, x30, lsl #4
+    ldr x30, [x28, #0x128]       // H
+    stp x15, x30, [x6]
+    ldr x15, [x28, #0x130]
+    mov x30, x7                  // guest LR = the return address
+    br x15
+
+// hv_ijc0_thunk: an indirect branch's lookup (BR/BLR), shared, way 0 included (put_ijc_jump_reg's
+// outlined form). x15 = the target VA, x7 = the site's packed {flags, pc} word's address, x28 the
+// CPU, guest x30 live. A hit branches straight to the target block with guest x30 back; a miss
+// tails into hv_ijc_thunk's way 1..7 scan with the set pointer in x6 and the tag in x15; an asked
+// exit leaves at the target through hv_ijc_thunk's exit-only mode. No instruction here writes NZCV
+// before the miss branch: the guest's flags are live in the host register at a branch.
+    .p2align 2
+_hv_ijc0_thunk:
+    str x30, [x28, #240]         // guest x30, as hv_ijc_thunk expects it
+    ldr w6, [x28, #CPU_EXIT_REQ]
+    cbnz w6, Lijc0_exit
+    ldr x6, [x7]
+    lsr x30, x6, #48             // flags (x30 is a temp now)
+    and x6, x30, #1
+    add x6, x28, x6, lsl #3
+    ldr x6, [x6, #CPU_IJC_SALT]
+    eor x15, x15, x6             // the tag
+    eor x6, x15, x15, lsr #16
+    eor x6, x6, x15, lsr #46
+    ubfx x6, x6, #2, #IJC_SET_BITS
+    and x30, x30, #15
+    add x30, x28, x30, lsl #3
+    ldr x30, [x30, #CPU_IJC_TAB]
+    add x6, x30, x6, lsl #IJC_SET_SHIFT
+    ldr x30, [x6]                // way 0's tag
+    eor x30, x30, x15
+    cbnz x30, Lijc0_miss
+    ldr x6, [x6, #8]
+    ldr x30, [x28, #240]
+    br x6
+Lijc0_exit:
+    mov x30, x7                  // the site word's address, as hv_ijc_thunk's exit mode takes it
+    mov w6, #1
+    ldr x7, [x28, #CPU_IJC_THUNK]
+    br x7
+Lijc0_miss:
+    mov x30, x7
+    b _hv_ijc_thunk
+
+// hv_exit_pc_thunk: a dispatcher exit whose guest PC is in a site word (put_exit's outlined form;
+// put_exit_to's too). Guest x0 and x1 are already saved; x7 is the site word's address; the low
+// 48 bits, sign-extended, go to the HvCpu's pc and the CPU's exit routine is taken.
+    .p2align 2
+_hv_exit_pc_thunk:
+    ldr x15, [x7]
+    lsl x15, x15, #16
+    asr x15, x15, #16
+    str x15, [x28, #CPU_PC]
     ldr x1, [x28, #CPU_EXIT]
     br x1
 

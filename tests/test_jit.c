@@ -415,8 +415,11 @@ static int test_plain_pool(void) {
         HvTransCachePlan p;
         if (hv_trans_cache_plan(&m.trans_cache, i, &p) != 0) continue;
         for (uint32_t k = 0; k < p.npool; k++) {
-            if (p.pool[k] == ret - (uint64_t)(uintptr_t)jit_programs_begin) moved = 1;
-            if (p.pool[k] == ret && p.kinds[k] == HV_TC_POOL_PC) plain = 1;
+            /* The outlined call (HV_OUTLINE) keeps the return address in a packed POD_PC48 word
+               (its low 48 bits; the flags sit above), the inline form in a plain POD_PC one. */
+            uint64_t v = p.pool[k], lo = v & 0xffffffffffffull;
+            if (lo == ret - (uint64_t)(uintptr_t)jit_programs_begin) moved = 1;
+            if ((v == ret && p.kinds[k] == HV_TC_POOL_PC) || (lo == ret && p.kinds[k] == HV_TC_POOL_PC48)) plain = 1;
         }
     }
     if (!hv_knob[HV_K_MOVIMM]) bad |= !plain || moved; /* with HV_MOVIMM the address is built in a register, no pool entry */

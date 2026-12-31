@@ -93,6 +93,9 @@ enum EngineTuning {
             Knob(name: "HV_JIT_IMAGE", title: "Keep the placed code across boots",
                  detail: "Saves what the code cache placed at the end of a session -- each block's words at the offsets they were written to -- and puts it back when the Mac's kernel has been found, so a block that was placed last session is in the cache this one without being placed again. Exits that cannot be re-chained this boot stay on their stubs, and a block whose page no longer holds the bytes it was made from is left to its plan. Needs the translation cache.",
                  on: "1", off: "0", defaultOn: true),
+            Knob(name: "HV_OUTLINE", title: "Keep the hot sequences in shared thunks",
+                 detail: "A return's lookup, a call's return-table store, an indirect branch's lookup and the dispatcher exit now branch to shared routines at the start of each 1 MB chunk of translated code instead of carrying their own copy of the words: blocks are smaller (more translated code fits in the same code cache and pinned tier) and the extra branch is the price. Off keeps the older, larger inline form.",
+                 on: "15", off: "0", defaultOn: true),
         ]),
         KnobSection(title: "Memory and TLB", symbol: "memorychip", knobs: [
             Knob(name: "HV_WC", title: "Remember page-table walks",

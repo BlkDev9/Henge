@@ -199,12 +199,15 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
                 uint32_t hot_words = p->flat ? p->pool_at : p->nhot;
                 uint32_t cold_words = p->flat ? 0 : p->pool_at;
                 uint32_t cold_off = m->block_cold ? m->block_cold[b - m->blocks] : ~0u;
+                /* A block's cold part may be its pool alone (cold_words 0, the pool at cold_off):
+                   an outlined return's block is one. cold_off still names the pool's place. */
+                int cold_ok = p->flat || (cold_off != ~0u &&
+                                          (!(cold_words || p->npool) ||
+                                           (cold_off < r->capacity && (img_in_ring(r, cold_off) || img_in_pin(r, cold_off)))));
                 if (hot_words > HV_TRANS_CACHE_MAX_WORDS || cold_words > HV_TRANS_CACHE_MAX_WORDS ||
                     p->npool > HV_TRANS_CACHE_MAX_POOL || p->nsite > HV_TRANS_CACHE_MAX_SITES ||
-                    p->nrel > HV_TRANS_CACHE_MAX_RELS ||
-                    (p->flat && !hot_words) || (!p->flat && (cold_words == 0 || cold_off == ~0u)) ||
-                    (cold_words && cold_off >= r->capacity) ||
-                    (cold_words && !img_in_ring(r, cold_off) && !img_in_pin(r, cold_off))) continue;
+                    p->nrel > HV_TRANS_CACHE_MAX_RELS || !cold_ok ||
+                    (p->flat && !hot_words)) continue;
                 size_t blob = (size_t)hot_words * 4 + (size_t)cold_words * 4 + (size_t)p->npool * 9 +
                               (size_t)p->nsite * 32 + (size_t)p->nrel * 6;
                 if (data_len + blobs_len + blob > budget || data_len + blobs_len + blob > 0xf0000000u) {
@@ -533,10 +536,12 @@ static int64_t restore_check_real(HvMachine *m, const ImgRec *rc, const unsigned
         rc->pool_words > HV_TRANS_CACHE_MAX_POOL || rc->nsite > HV_TRANS_CACHE_MAX_SITES ||
         rc->nrel > HV_TRANS_CACHE_MAX_RELS)
         IMG_OUT(2);
-    if (flat ? !rc->hot_words : (!rc->cold_words || rc->cold_off == ~0u)) IMG_OUT(3);
+    if (flat ? !rc->hot_words : rc->cold_off == ~0u) IMG_OUT(3);
     HvJitRegion *r = &m->jit;
     if (!img_in_ring(r, rc->hot_off) && !img_in_pin(r, rc->hot_off)) IMG_OUT(4);
-    if (rc->cold_words && !img_in_ring(r, rc->cold_off) && !img_in_pin(r, rc->cold_off)) IMG_OUT(5);
+    /* A non-flat block's cold part may be its pool alone (cold_words 0, the pool at cold_off). */
+    if (!flat && (rc->cold_words || rc->pool_words) && !img_in_ring(r, rc->cold_off) && !img_in_pin(r, rc->cold_off))
+        IMG_OUT(5);
     /* A trampoline sits wholly before the block that named it, in the region. */
     if (rc->tramp_off != ~0u &&
         (rc->tramp_off + hv_chunk_tramp_count() > rc->hot_off &&
