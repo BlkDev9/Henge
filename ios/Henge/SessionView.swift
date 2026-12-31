@@ -431,14 +431,16 @@ struct SessionView: View {
             // session view (a Metal layer drops out of a SwiftUI rasterization), so
             // nothing here blurs for the page.
             // The Details page arrives the way the app's pages do: PageArrive draws it
-            // from 0.9 at its top-left — the slot filled on a wide screen, the phone's
-            // width grown into on a narrow one — faded in on the page's own spring, not the
+            // from 0.9 at its top-left, the slot filled at every moment of the settle by
+            // the frame's own enlargement, and its column capped at the slot's width by
+            // the `deskPageWidth` environment — faded in on the page's own spring, not the
             // sheet's slide up from the bottom. Kept mounted, as a tab's page is, so the
             // settle has a page to play on; a sibling of the session's stack, so it lies in
             // the safe area — inside the stack, which ignores the safe area, its Done bar
             // would sit under the notch. Away, it answers no touches and is hidden.
             GeometryReader { page in
                 details
+                    .environment(\.deskPageWidth, page.size.width)
                     .modifier(PageArrive(t: showDetails ? 1 : 0, size: page.size))
                     .onChange(of: showDetails) { _, on in
                         detailsBackdropTask?.cancel()

@@ -307,8 +307,12 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
     int want = __atomic_load_n(&q->apply, __ATOMIC_RELAXED);
     HvPerCpu *p = cpu->pc_state;
     if (want != p->qos_have) {
+        /* Each CPU's fast class is its own: vCPUs beyond the host's performance cores run at
+           user initiated instead of user interactive (host/vm.c, hv_vm_cpu_qos), and coming
+           back from the efficiency-core policy must not put them on the wrong class. */
+        qos_class_t base = (qos_class_t)(p->qos_base ? p->qos_base : hv_qos_base);
         pthread_set_qos_class_self_np(want == HV_QOS_SLOW ? (qos_class_t)q->slow : want == HV_QOS_POINTER ? (qos_class_t)q->pointer_class
-                                                                                                        : (qos_class_t)hv_qos_base, 0);
+                                                                                                        : base, 0);
         p->qos_have = want;
         hv_cpu_stats(cpu)->qos_moves++;
     }

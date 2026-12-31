@@ -107,8 +107,9 @@ void hv_vm_set_poll(void (*poll)(void));
 int hv_vm_start(int cpu0, void (*on_exit)(int reason));
 /* Call on a thread before it runs guest code (hv_vm_start's threads do): see vm.c. */
 void hv_vm_prepare_cpu_thread(void);
-/* That, and the scheduling class the guest's CPUs run at. */
-void hv_vm_cpu_qos(void);
+/* That, and the scheduling class the guest's CPU threads run at: cpu_index picks the class
+   (a vCPU beyond the host's performance cores is parked on efficiency cores). */
+void hv_vm_cpu_qos(int cpu_index);
 /* Run CPU 0 on the calling thread (what hv_vm_start does on its own thread); returns its exit reason. */
 int hv_vm_run_cpu0(void);
 /* Stop at the next block; the CPUs' threads end. */

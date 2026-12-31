@@ -371,6 +371,7 @@ typedef struct HvPerCpu {
     struct HvRegSite *reg_sites;
     uint32_t reg_site_gen;
     int qos_have;                /* HV_QOS_FAST or HV_QOS_SLOW: the class this CPU's thread last asked for */
+    int qos_base;                /* qos_class_t this CPU's fast class (a vCPU beyond the performance cores runs lower); 0: hv_qos_base */
     /* --stats: which guest process this CPU was running at its ticks (hv_proc_sample), started afresh like reg_sites. */
     struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */
     uint32_t proc_gen;

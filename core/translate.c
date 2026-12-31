@@ -3797,6 +3797,13 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         hv_jit_write(&m->jit, cold, e->cold, e->pool_at * 4);
         hv_jit_write(&m->jit, cold + e->pool_at, e->pool, e->npool * 8);
     }
+    /* The async page pass holds the translation lock through this placement so its reservation
+       and writes cannot straddle an eviction or flush. The instruction-cache pass is not part of
+       that reservation: the block is not in the hash until its publish (preplace_publish checks
+       the placement's generation again), so finishing it after the unlock keeps the barrier out
+       of the critical section from which the 2026-12-31 log showed `publish` held 5-6.6% of a
+       CPU while a placement ran. A CPU's placement (locked == 0) was never under the lock here. */
+    if (locked) hv_tr_unlock(m);
     hv_jit_finish2(&m->jit, dst, e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->ncold); /* one wait for both parts */
     b->code = dst;
     for (uint32_t k = 0; k < e->nsite; k++) {
@@ -3816,7 +3823,6 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         m->slot_stub[e->site[k].slot] = hv_slot_enc(m, (e->site[k].stub_cold ? cold : dst) + e->site[k].stub);
         m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? hv_slot_enc(m, dst + e->site[k].cond_at) : 0u;
     }
-    if (locked) hv_tr_unlock(m);
     return 0;
 }
 

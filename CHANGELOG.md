@@ -6,24 +6,102 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
-### The translation lock spins instead of yielding, so a collision no longer costs a scheduling quantum
+### The extra vCPU is an efficiency CPU to the guest too, not a fourth identical core
+- macOS only schedules background work onto efficiency cores when its device tree says which CPUs
+  are which: XNU's `ml_parse_cpu_topology` reads each `/cpus/cpuN` node's `cluster-type` (`'P'`/`'E'`)
+  and derives the cluster from Aff1 of its `reg`. The VM's tree had neither, and every vCPU had
+  Aff1 0, so macOS saw one flat cluster and load-balanced onto the 4th vCPU just as on the other
+  three — the one iOS parks on an efficiency core under the QoS split above.
+- With more vCPUs than the host's performance cores (and no installer boot, and `HV_DT_FIXUP` not
+  `off`), `host/vm.c` now sets `HvCfgParams.perf_cpus`: CPUs 0..perf-1 are the performance cluster
+  (Aff1 0) and the rest the efficiency cluster (Aff1 1). `devices/cfg.c` gives AVPBooter those
+  `cpu_ids`, `devices/vmapple.c` sets each vCPU's MPIDR with the same Aff1 (Aff0 stays the CPU
+  index), and `devices/gicv3.c` routes an SPI by the full Aff1/Aff0 (a flat Aff0 still falls back
+  to CPU c). PSCI `CPU_ON`/`AFFINITY_INFO` in `core/exception.c` match the full affinity and still
+  accept a firmware's linear CPU index.
+- `host/dt_fixup.c` marks the finished ADT's CPU nodes before XNU reads them: `reg` gains Aff1 1 on
+  the efficiency CPUs, `cpu-id` stays the logical index, and `cluster-type`/`cluster-id` are written
+  by renaming the firmware's generic `peripheral-frequency`/`memory-frequency` slots in place — no
+  node grows, so it fits the final tree's small zero slack. The `HV_CPU_CLUSTERS=0`/`off` switch
+  disables the split for an A/B boot. No conflict with the host QoS split: that places the vCPU
+  thread, this tells macOS which vCPUs are the slow ones. `HV_QOS=init` still gets the guest P/E
+  topology (its host threads just all run at one class).
+- Checked on the build Mac: `test_dt_fixup` (including the new CPU cluster test), `test_devices`
+  (742 checks), `test_shutdown`, `test_exc`, `build/vm.o` and `make ios-sim-lib IOS_STUBS=1` pass.
+  Not yet booted in a guest: the log's `CPU clusters: CPUs 0-2 performance, 3-3 efficiency` and
+  `sysctl hw.nperflevels hw.perflevel0.name hw.perflevel1.name` (expect 2, Performance, Efficiency)
+  are the check.
+
+### A vCPU beyond the host's performance cores runs on an efficiency core instead of sharing one
+- The 2026-12-31 4-CPU log (iPad16,3, 9-core M4 = 3 performance + 6 efficiency cores) showed the
+  default `HV_QOS=ui` putting every vCPU thread at `QOS_CLASS_USER_INTERACTIVE`: iOS keeps four such
+  threads on the three performance cores, time-slicing one, while the six efficiency cores stay idle
+  apart from the utility worker. The guest sees four identical CPUs, so macOS load-balances onto the
+  time-sliced one and foreground work lands there.
+- `host/vm.c`'s `hv_vm_cpu_qos` now takes the CPU index: with `HV_QOS=ui` (the default), vCPUs
+  `0..perfcores-1` stay at user interactive and vCPUs `perfcores..` ask for user initiated, so iOS parks
+  them on efficiency cores. `perfcores` is read from `hw.perflevel0.physicalcpu` (3 if unreadable).
+  `HV_QOS=init` / `default` still puts every CPU at that one class (for A/B runs). The one log line
+  names the split when it applies. `HvPerCpu.qos_base` keeps each CPU's fast class so the optional
+  efficiency-core policy (`HvQos`, off by default) restores the right class per CPU; `hv_vm_cpu_qos`
+  callers in `host/vm.c` and `host/main.c` pass their CPU index. The settings choice's description
+  says what the default now does.
+- Verified on the build Mac: `build/vm.o` compiles cleanly, `test_devices` (742 checks) and
+  `test_shutdown` pass, `make ios-sim-lib IOS_STUBS=1` builds. Not yet booted in a guest; the log's
+  `CPU threads: 3 performance core(s); CPUs 0-2 user interactive, 3-3 user initiated` line and the
+  4-CPU run's throughput are the check.
+
+### Remote TLBIs wait for a page walk to end instead of posting to the other CPU
+- The 2026-12-31 field log (build `2578296814e3`, 4 CPUs, 256 MB spill) had `TLBIs left to other CPUs/s:
+  raced 4,700–8,818`, `remote drop races/s: walking 15,000–35,000`, and `waits: tlbi acks 7,293/s
+  74.2%` / `4,707/s 94.3%` of one CPU. A drop that met another CPU mid page-walk or mid branch-cache
+  fill was retried only 4 times with 64 `yield`s (a few hundred nanoseconds), so it almost always gave
+  up and posted the TLBI: the target then had to leave guest code to apply it and the issuer waited in
+  `hv_cpu_sync` (a sleep of up to 100 us per turn).
+- `core/sysreg.c` now retries the remote drop (`hv_tlbi_drop_remote_va` / `_range`) until the walk or
+  fill ends or 20 us pass (`mach_absolute_time` budget of 480 ticks), then posts as before. A walk is
+  over in microseconds; the wait is bounded so a target stuck in a long switch walk still gets the
+  posted request. No new state, no change to what a successful drop does.
+
+### The async worker's instruction-cache pass no longer runs under the translation lock
+- `publish` was held 5.1–6.6% of one CPU in the same log (up from 1.4% in the 3-CPU log) while `translate
+  lock` waited 10–15%: the page-pass worker (`hv_self == NULL`) takes `HV_TR_PUBLISH` across all of
+  `hv_translate_place`, including `hv_jit_finish2` (`dsb ish` + `ic ivau` per line + `isb`), and the
+  block is not in the hash until `preplace_publish` runs after placement anyway.
+- `core/translate.c` unlocks before `hv_jit_finish2` on the locked (worker) path and writes the slot
+  site/stub/cond words after it, as a CPU's placement already does (a CPU never holds the translation
+  lock through `hv_translate_place`). `preplace_publish` still re-checks the page generation, flush and
+  placement epoch before publishing, so a placement that goes stale during the icache pass is dropped.
+
+### The spill directory is sized for the plans it really stores
+- The spill table took 640 bytes a plan; the outlined emitter's plans average ~300 bytes plus the
+  56-byte record header, so a 256 MB spill filled 793K of its 1.05M slots (76%). Every cache miss then
+  ran both the exact and content spill lookups through two spaces and two fingerprint passes, probing
+  up to the 64-slot cap in a three-quarters-full table — while `from the spill` was 0–570/s. In the
+  2026-12-31 log a cache miss under the warm 90%-full arena cost tens to hundreds of microseconds of
+  `translate_ticks` per block (`translated 16.5–20K/s` at `295–333%` of wall).
+- `core/trans_cache.c` sizes the table at 384 bytes a record instead: a 256 MB spill gets 2.1M slots
+  (~32% load, 16 MB more directory) and a 1 GB spill 8.4M. The spill header records `slots`, so an
+  existing file with the old count is reformatted on open, as with any fingerprint change.
+
+### The translation lock spin was tried and reverted: the new log's waits were still there, held longer
 - The 174 s interval of the 2026-12-31 field log (build `fb7d95de8197`, iPad16,3 iPadOS 27.3, macOS 15
   guest Mac14,2, 3 CPUs, 2048 MB RAM) had `translation lock 1317/s 46.0% of one CPU` while the lock's
-  own holds were `publish 1.4%`, `chain 1.3%` of one CPU: collisions were 1.3–2.3% of ~70K lock
-  takes/s, and the lock was held only ~0.3 us on average. The wait was the waiter: `hv_tr_lock`
-  (`core/dispatch.c`) gave up its 128-`yield` spin and called `sched_yield()` up to 8 times before
-  retrying, and on the vCPU thread that hands the core over for a whole scheduling quantum (~0.35 ms
-  per collision: `other 0.3 ms`, `publish 0.37 ms`, `chain 0.40 ms` average).
-- `hv_tr_lock` now spins with `pthread_mutex_trylock` every 8 yields for up to 4096 iterations (about
-  512 tries, tens of microseconds) before falling back to `pthread_mutex_lock`; the `sched_yield()`
-  loop is gone. A holder that is really parked (the async worker placing, an eviction, a flush) is
-  still waited for in the kernel. The publish, chain, retire, revive, invalidate, flush, evict and
-  image lock users are unchanged.
-- Verified on the build Mac: `test_jit` (13 programs x 2 seeds, 361 blocks, includes
-  `test_worker_place_lock`), `test_workload` (16 checks), `test_boot27` (45 checks), `test_exc` (110
-  checks), `test_mmu` (511 checks), `test_trans_cache` all pass; `make ios-sim-lib IOS_STUBS=1`
-  builds. Not booted in a guest: the next `--stats` `translation lock` line is what says whether the
-  waits drop from 46% to the lock's own ~2.7% hold time.
+  own holds were `publish 1.4%`, `chain 1.3%` of one CPU. `hv_tr_lock` (`core/dispatch.c`) was changed
+  from its 128-`yield` spin + 8 `sched_yield()` retries to spinning with `pthread_mutex_trylock` every
+  8 yields for 4096 iterations before `pthread_mutex_lock`.
+- The next field log (build `2578296814e3`, 4 CPUs, `HV_PIN_MB=512`, spill 256 MB, first boot cold
+  because the translation cache was refused as "from another build, another set of engine settings or
+  another guest") showed the lock `10–15%` of one CPU waited in nearly every interval, with `publish`
+  held `5.1–6.6%` (up from `1.4%`): the 512 trylocks a waiter now makes hammer the mutex's cache line
+  and slow the holder rather than catching a sub-microsecond section. The spin is reverted to the
+  previous loop (128 yields, then 8 `sched_yield` with trylock). The log also showed the lock is not
+  the main cost of that run: `translate_ticks` was `103–312%` of wall with 17–92K translations/s,
+  `wfi 0/s (0% idle)`, warm replay missing on `content misses 16,659/s` against `content hits 607/s`,
+  and in one interval range TLBIs raced so often that `tlbi acks` waited `94.3%` of one CPU
+  (`TLBIs left to other CPUs: raced 4,700/s`). Those are the next leads, not the lock.
+- Verified on the build Mac: `build/test_jit` builds after the revert (the lock users and semantics
+  are back to the version `test_jit`'s `test_worker_place_lock` already covered).
 
 ### The kva histogram now answers the window question in the periodic stats
 - Issue #2's window instruments both collected on the device, but only one of them was readable
@@ -1100,20 +1178,42 @@ Every change keeps its original author in the git history.
   without resting on the keyboard's Done alone, and the empty-field note tells the reader to
   tap it (MacSettingsView.swift).
 
-### The iPhone bottom edge's dissolve stops at the pill's top
-- The `bottomEdge` gradient was bottom-anchored to the whole stack, so its band ran over
-  the pill's place on iPhone — the iPad edge stands beside its pill in the layout, but
-  this one is a bottom overlay and read no safe area. The gradient's lowest edge is now
-  lifted onto the pill's measured top (`pillTopY`, read at the pill itself in the window's
-  space against the overlay's own bottom), so the dissolve runs above the pill and stops
-  where the pill begins — by position, not by layering (HengeApp.swift).
+### The iPhone tab pill: equal item widths, and its edge behind it at the window's bottom
+- Each iPhone pill label took `.frame(maxWidth: .infinity)`, so the three stretched into equal
+  thirds and the bar ran nearly the window's width. Content-hugging was tried and was wrong the
+  other way: a short label's pill read as a circle beside its wider neighbours. Equalising to
+  the widest label's measured width was too subtle to read as a change (the widest label is
+  only about 45 points inside), so the pills now take a fixed 64-point width — the native
+  item's — and the bar hugs its three equal items (HengeApp.swift).
+- The `bottomEdge` dissolve went through three placements that all failed on the device: a root
+  overlay that drew the wash over the pill, a lift onto the pill's measured top that put it
+  above the pill, and a background inside the pill's own inset, whose region clipped the wash
+  to the pill's band so it never read behind the pill's material at all. It is root chrome
+  beside the pill now, as the iPad's edge is at the top: drawn over the pages, under the pill
+  (the pill is a stack sibling at a higher `zIndex`, not an inset), bottom-anchored at the
+  window's bottom edge — the stack is full-bleed, as the pages' own colour is — so the wash
+  covers the pill's whole band and runs 18 points above it (HengeApp.swift).
+- The pill sat a home indicator's height above the screen's bottom edge, higher than the native
+  bar's glass. It is bottom-anchored in the stack now, its bottom fourteen points up — above
+  the home indicator, whose line draws over its glass as it does over the native bar's. The
+  pages keep the pill's old 68-point clearance as a safe-area inset of their own, so the
+  scroll's end stays above the pill without a cut line (HengeApp.swift).
 
-### The iPhone tab pill bar hugs its items instead of spanning the window
-- Each iPhone pill label took `.frame(maxWidth: .infinity)`, so the three stretched into
-  equal thirds and the bar ran nearly the window's width. The pills now hug their labels,
-  so the bar is only as wide as its three items and the safe-area inset centres it — the
-  native floating tab bar's shape. The highlight, the accent copy and the drag still read
-  the pills' own measured frames, so nothing else in the bar changes (HengeApp.swift).
+### The page settle draws out of its rectangle on a phone, centred, and wraps once
+- The settle (`PageArrive`) enlarged a page's frame by its scale only on a slot wider than the
+  680-point column — iPad — and kept a phone's frame at its own width, which left the incoming
+  page hugging the slot's top-left at 0.9, off centre, with bare edges at the right and bottom
+  instead of drawing out of the rectangle as the iPad's does. The enlargement is back for every
+  slot: the scaled page fills its slot edge to edge at every moment of the settle, on a phone
+  as on an iPad.
+- What made a phone's descriptions re-wrap under that enlargement was the column, not the
+  frame: with no cap narrower than the inflated frame, a phone's text laid out at the frame's
+  width (a tenth wider than the screen) and changed its wrap on every frame of the settle.
+  `deskColumn` now caps at the narrower of its 680 points and the page's own slot, carried in
+  a new `deskPageWidth` environment that the page containers set (`page` in HengeApp, the
+  session's Details): a phone's descriptions lay out once, at the phone's width, and the
+  column renders centred through the whole settle, as an iPad's has always done (Theme.swift,
+  HengeApp.swift, SessionView.swift).
 
 ### User mappings' translation anchors, and a page pre-decode pass (the desktop's translation churn)
 - The 2026-12-27 log's desktop numbers (`/scratchpad/henge.log`: 25-95K blocks/s translated, translate

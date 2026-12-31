@@ -1718,11 +1718,16 @@ int hv_trans_cache_spill(HvTransCache *c, const char *path, size_t mb) {
     memcpy(spill_path + plen, ".spill", 7);
     uint64_t len = ((uint64_t)mb << 20) & ~4095ull;
     uint64_t body = len - SPILL_HEADER;
-    /* About two slots a record, at the plan size the arena measured (roughly 640 bytes a plan, a
-       header and a block's words). A table with room to spare is not optional: the probe window is
-       bounded, so a full one would start refusing plans that are there. */
+    /* About two slots a record, at the plan size the arena measured (roughly 300 bytes a plan,
+       plus the 56-byte record header). The old 640-byte estimate left a 256 MB ring's table
+       three-quarters full (793K records in 1.05M slots; `spilled 793221`, the 2026-12-31 log),
+       where an unsuccessful lookup probes to the 64-slot cap on every space and fingerprint
+       pass of both the exact and content spill lookups. Plan size has only gone down since
+       with the outlined emitter, so use 384: a 256 MB spill gets 2.1M slots (16 MB more
+       directory, ~32% load), a 1 GB spill 8.4M. The header carries `slots`, so an existing
+       spill with the old count is reformatted on open, like any changed settings file. */
     uint64_t slots = 1024;
-    while (slots < (body / 640) * 2) slots <<= 1;
+    while (slots < (body / 384) * 2) slots <<= 1;
     uint64_t data_off = (SPILL_HEADER + slots * SPILL_SLOT + 4095) & ~4095ull;
     if (data_off + 4096 > len) { free(spill_path); return -1; }
     int fd = open(spill_path, O_RDWR | O_CREAT, 0600);

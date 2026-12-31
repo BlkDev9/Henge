@@ -568,26 +568,37 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
             } else if (by_va) {
                 npages = 1;
             }
+            /* A drop that raced a page walk or cache fill of c's (they are short) is tried again
+               until the walk ends or this budget runs out; then c does it, and we wait. The
+               old four tries of 64 yields lasted a few hundred ns, so a drop that met a walk
+               almost always went to c: the 2026-12-31 log had 4.7-8.8K posted TLBIs/s and
+               `tlbi acks` waiting up to 94% of one CPU (a posted TLBI costs a cross-CPU kick
+               and a sleep in hv_cpu_sync), while a walk is over in a few us. */
+            const uint64_t retry_ticks = 480; /* 20 us at 24 MHz */
             uint64_t seq[HV_MAX_CPUS] = {0};
             for (int i = 0; i < m->ncpus; i++) {
                 HvCpu *c = m->cpus[i];
                 if (!c || c == cpu) continue;
-                /* Done from here entirely if it can be; else c does it, and we wait.
-                   A drop that raced a page walk or cache fill of c's (they are
-                   short) is tried again a few times first. */
+                /* Done from here entirely if it can be; else c does it, and we wait. */
                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
                 if (done && npages > 1 && hv_knob[HV_K_RANGEDROP] > 0) {
-                    int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid)) == 0; t++)
+                    uint64_t until = mach_absolute_time() + retry_ticks;
+                    int r = hv_tlbi_drop_remote_range(c, va, npages, asid);
+                    while (r == 0 && mach_absolute_time() < until) {
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                        r = hv_tlbi_drop_remote_range(c, va, npages, asid);
+                    }
                     done = r == 1;
                     if (r < 0) why = 3;
                 }
                 else for (uint64_t p = 0; done && p < npages; p++) {
                     uint64_t pva = va + (p << HV_TLB_PAGE_BITS);
-                    int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid)) == 0; t++)
+                    uint64_t until = mach_absolute_time() + retry_ticks;
+                    int r = hv_tlbi_drop_remote_va(c, pva, asid);
+                    while (r == 0 && mach_absolute_time() < until) {
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
+                        r = hv_tlbi_drop_remote_va(c, pva, asid);
+                    }
                     done = r == 1;
                     if (r < 0) why = 3;
                 }

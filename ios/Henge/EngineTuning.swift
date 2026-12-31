@@ -194,7 +194,7 @@ enum EngineTuning {
                  on: "1", off: "0", defaultOn: true),
         ], choices: [
             Choice(name: "HV_QOS", title: "The Mac's CPU threads' class",
-                   detail: "The scheduling class the Mac's CPU threads run at. User interactive asks iOS to keep them on the performance cores; user initiated lets iOS park one on an efficiency core when there are more Mac CPUs than the device has.",
+                   detail: "The scheduling class the Mac's CPU threads run at. User interactive keeps the Mac's CPUs on the performance cores up to their number; any further CPUs run at user initiated, so iOS parks them on efficiency cores instead of time-sharing a performance core with another CPU (a 4th CPU on a 3-performance-core iPad). User initiated runs every Mac CPU at that class; system default uses the default class.",
                    defaultValue: "ui",
                    options: [
                        Choice.Option(label: "User interactive", value: "ui"),

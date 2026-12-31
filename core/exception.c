@@ -248,8 +248,13 @@ void hv_eret(HvCpu *cpu) {
 }
 
 static HvCpu *cpu_by_mpidr(HvMachine *m, uint64_t mpidr) {
+    uint64_t want = mpidr & 0xff00ffffffull;
     for (int i = 0; i < m->ncpus; i++)
-        if (m->cpus[i] && (m->cpus[i]->mpidr & 0xff00ffffffull) == (mpidr & 0xff00ffffffull)) return m->cpus[i];
+        if (m->cpus[i] && (m->cpus[i]->mpidr & 0xff00ffffffull) == want) return m->cpus[i];
+    /* A firmware naming CPUs by linear index (the flat config before the cluster split) still
+       reaches the right vCPU: the split keeps Aff0 as the index and only adds Aff1 on E cores. */
+    uint64_t aff = mpidr & 0xffffffull;
+    if ((aff & 0xff00) == 0 && aff < (uint64_t)m->ncpus && m->cpus[aff]) return m->cpus[aff];
     return NULL;
 }
 

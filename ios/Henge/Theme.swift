@@ -530,10 +530,42 @@ extension EnvironmentValues {
     }
 }
 
+/// The page slot's own width, for `deskColumn`'s cap: the settle's inflated frame lays a
+/// page out wider than the screen (a phone's by a scale of 0.9), and without the slot's
+/// width the column would fill that larger frame and wrap its descriptions to different
+/// lines through the settle. The page's container sets it (`page` in HengeApp, the
+/// session's Details); nil where no page settle runs.
+private struct DeskPageWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    var deskPageWidth: CGFloat? {
+        get { self[DeskPageWidthKey.self] }
+        set { self[DeskPageWidthKey.self] = newValue }
+    }
+}
+
+/// `deskColumn` as a modifier, so it can read the slot's width: the column is capped at
+/// the narrower of the 680-point reading width and the page's own slot, so a phone's
+/// descriptions lay out once — at the phone's width — however wide the settle's inflated
+/// frame is, while an iPad keeps the 680 cap it has always had.
+private struct DeskColumn: ViewModifier {
+    @Environment(\.deskPageWidth) private var pageWidth
+
+    func body(content: Content) -> some View {
+        let cap: CGFloat
+        if let pageWidth, pageWidth > 0 { cap = min(680, pageWidth) } else { cap = 680 }
+        return content
+            .frame(maxWidth: cap)
+            .frame(maxWidth: .infinity)
+    }
+}
+
 extension View {
     /// Keeps a page's content a readable width on a big screen.
     func deskColumn() -> some View {
-        frame(maxWidth: 680).frame(maxWidth: .infinity)
+        modifier(DeskColumn())
     }
 
     /// A card on the page. The fill is the environment's (`deskCardFill`): Desk.card

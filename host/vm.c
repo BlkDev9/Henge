@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <signal.h>
+#include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -56,6 +57,7 @@ static int refresh_started;
 static int legacy_identity;
 static HvDisk disk = {.fd = -1, .wfd = -1}, aux = {.fd = -1, .wfd = -1};
 static int machine_created, signals_installed;
+static int hv_vm_perf_cores(void);
 static uint64_t boot_args_offset;
 static double boot_last_scan;
 static int net_on;
@@ -916,9 +918,22 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         snprintf(id.model_number, sizeof id.model_number, "%s", c->model_number);
     if (c->identity_uuid) parse_uuid(c->identity_uuid, id.uuid);
     legacy_identity = c->legacy_identity != 0;
+    /* The vCPUs are split the way the host's cores are: CPUs up to the host's performance-core
+       count form the guest's performance cluster (Aff1 0), the rest its efficiency cluster
+       (Aff1 1), and the tree fixup marks the same CPUs in the tree XNU reads. With
+       HV_DT_FIXUP=0/off, HV_CPU_CLUSTERS=0/off, or an installer boot the guest stays one flat
+       cluster, as it always was. */
+    int cpu_perf = 0;
+    {
+        const char *dt = getenv("HV_DT_FIXUP"), *cl = getenv("HV_CPU_CLUSTERS");
+        int off = (dt && (!strcmp(dt, "0") || !strcmp(dt, "off"))) ||
+                  (cl && (!strcmp(cl, "0") || !strcmp(cl, "off")));
+        int perf = hv_vm_perf_cores();
+        if (!c->installer && !off && perf > 0 && ncpus > perf) cpu_perf = perf;
+    }
     HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed,
                        .omit_sound_device = c->omit_sound_device, .serial = id.serial,
-                       .model = id.model, .soc_name = id.soc_name};
+                       .model = id.model, .soc_name = id.soc_name, .perf_cpus = (uint32_t)cpu_perf};
     memcpy(cfg.mac_en0, mac, 6);
     /* The other addresses the firmware hands the guest: distinct, stable, and the Wi-Fi one is what
        the legacy NAC signing path reads even when the guest uses Ethernet. */
@@ -964,6 +979,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
     hv_dt_fixup_set_display_identity(!c->omit_display_identity); /* the Mac's display identity switch */
     hv_dt_fixup_set_display_corner(c->display_corner); /* the device's screen corners */
+    hv_dt_fixup_set_cpu_clusters(ncpus, cpu_perf); /* P/E cluster split, when the host has fewer P cores than vCPUs */
     /* The tree's model identifier and product name become the same Mac the config region names;
        an app that asked for the device Henge runs on (reportHostIdentity) still wins. */
     const char *product_name = c->product_name && *c->product_name ? c->product_name : id.product_name;
@@ -1215,11 +1231,29 @@ void hv_vm_prepare_cpu_thread(void) {
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 }
 
-/* iOS parks lower-class threads on efficiency cores readily, and with more vCPUs than
-   performance cores one of the guest's CPUs would land there: the class is what keeps every
-   CPU thread on the big cores (user interactive, the default since 2026-12-16; user initiated
-   before, which an env file had to raise). */
-void hv_vm_cpu_qos(void) {
+/* How many performance cores the host device has: hw.perflevel0.physicalcpu on Apple Silicon
+   (3 on a 9-core M4 iPad, 4 on the 10-core models, 4 on an M1/M2 iPad Pro). 3 if the sysctl
+   cannot be read, which is the count this app's 3-CPU default was chosen for. */
+static int hv_vm_perf_cores(void) {
+    static int n = -1;
+    if (n < 0) {
+        int v = 0;
+        size_t sz = sizeof v;
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &v, &sz, NULL, 0) == 0 && v > 0) n = v;
+        else n = 3;
+    }
+    return n;
+}
+
+/* iOS parks lower-class threads on efficiency cores readily. With HV_QOS=ui (the default) the
+   vCPUs up to the host's performance-core count ask for user interactive, which keeps them on
+   the big cores; any vCPU beyond that asks for user initiated instead, so iOS parks it on an
+   efficiency core rather than time-slicing it with another vCPU on a performance core (the
+   4-CPU log of 2026-12-31: four user-interactive vCPUs on three performance cores). Methods
+   that need the extra cores, like a compile or Spotlight's indexing, then get a core of their
+   own; the first three keep the whole performance cores. HV_QOS=init or default still puts
+   every CPU at that one class, for testing. */
+void hv_vm_cpu_qos(int cpu_index) {
     hv_vm_prepare_cpu_thread();
     /* HV_QOS=ui|init|default (testing): the class the guest's CPUs run at. */
     const char *q = getenv("HV_QOS");
@@ -1231,14 +1265,33 @@ void hv_vm_cpu_qos(void) {
     if (q && !strcmp(q, "ui")) c = QOS_CLASS_USER_INTERACTIVE;
     else if (q && !strcmp(q, "init")) c = QOS_CLASS_USER_INITIATED;
     else if (q && !strcmp(q, "default")) c = QOS_CLASS_DEFAULT;
+    int perf = 0, split = 0;
+#if TARGET_OS_IPHONE
+    perf = hv_vm_perf_cores();
+    if (c == QOS_CLASS_USER_INTERACTIVE && cpu_index >= perf) c = QOS_CLASS_USER_INITIATED, split = 1;
+#else
+    (void)cpu_index;
+#endif
     if (c != QOS_CLASS_DEFAULT) pthread_set_qos_class_self_np(c, 0);
-    hv_qos_base = c; /* what the CPUs go back to from the efficiency cores (HvQos) */
+    if (cpu_index >= 0 && cpu_index < HV_MAX_CPUS && cpus[cpu_index].pc_state)
+        cpus[cpu_index].pc_state->qos_base = (int)c; /* what this CPU goes back to from the efficiency-core policy (HvQos) */
+    if (cpu_index == 0) {
+        hv_qos_base = c;
+#if TARGET_OS_IPHONE
+        if (split || (ncpus > perf && c == QOS_CLASS_USER_INTERACTIVE))
+            fprintf(stderr, "hengevm: CPU threads: %d performance core(s); CPUs 0-%d user interactive, %d-%d user initiated (efficiency cores)\n",
+                    perf, perf - 1, perf, ncpus - 1);
+#else
+        (void)perf;
+        (void)split;
+#endif
+    }
 }
 
 /* CPUs 1 and up: run whenever PSCI CPU_ON starts them; the machine stops with CPU 0. */
 static void *secondary_thread(void *arg) {
     HvCpu *c = arg;
-    hv_vm_cpu_qos();
+    hv_vm_cpu_qos((int)c->index);
     int r = hv_run(c);
     if (!c->halted)
         fprintf(stderr, "hengevm: cpu %u stopped (%s) at pc %llx el%u\n", c->index, hv_vm_reason_name(r),
@@ -1402,7 +1455,7 @@ int hv_vm_continue(void) {
 
 static void *cpu0_thread(void *unused) {
     (void)unused;
-    hv_vm_cpu_qos();
+    hv_vm_cpu_qos(0);
     int r = hv_vm_run_cpu0();
     if (atomic_load(&cpus[0].halted) == HV_HALT_SAVE && hv_vm_finish_pause() == 0) return NULL;
     pthread_mutex_lock(&pause_mu);

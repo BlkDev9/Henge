@@ -59,6 +59,14 @@ static int display_pending = 1, display_ready, display_on = 1;
    display-corner-radius (a u32, 0 on Apple's own trees: square corners). Set before
    start, taken there; a start with no call writes 0, as Apple's own trees do. */
 static uint32_t display_corner_pending, display_corner;
+/* The vCPU cluster split (hv_dt_fixup_set_cpu_clusters below): the host's performance-core
+   count for this start. With more vCPUs than that, the finished tree's CPU nodes are marked
+   as Apple's are -- cluster-type 'P' on CPUs 0..perf-1 and 'E' on the rest, cluster-id and
+   reg's Aff1 following -- so XNU builds two psets and keeps low-priority work off the
+   performance cluster. One shot, like the identity; 0 leaves the tree flat. */
+static int cpu_ncpus_pending, cpu_perf_pending, cpu_ready;
+static int cpu_ncpus, cpu_perf;
+static int cpu_diag;
 /* The machine's identity (hv_dt_fixup_set_identity): taken by start() and cleared there, so it
    applies to the machine it was set for and no other. */
 static HvPlatformId id_pending, identity;
@@ -919,6 +927,123 @@ static uint8_t *adt_find_path(uint8_t *root, uint64_t avail, const char *path, u
     return cur;
 }
 
+/* The CPU nodes of the held tree, marked as Apple's trees mark them: cpu-id keeps the
+   logical index, reg carries the MPIDR affinity (Aff1 1 on the efficiency cluster), and
+   cluster-type ('P'/'E', a 4-byte 'P'/'E' value) and cluster-id (Aff1) name the cluster.
+   AVPBooter builds the tree flat (reg = cpu-id = index, no cluster keys); the two keys take
+   the place of its generic peripheral-frequency and memory-frequency slots, so no node grows
+   and the patch needs none of the tree's growth slack. In place only: safe on every poll and
+   after XNU's DTEnd is fixed. */
+static int patch_cpu_clusters(uint8_t *root, uint64_t avail) {
+    if (!cpu_ncpus || !cpu_perf || cpu_perf >= cpu_ncpus) return 0;
+    uint64_t cpus_off = 0;
+    uint8_t *cpus = adt_find_path(root, avail, "/cpus", &cpus_off);
+    if (!cpus) {
+        if (!cpu_diag) {
+            cpu_diag = 1;
+            fprintf(stderr, "hengevm: device tree: no /cpus node to mark the CPU clusters\n");
+        }
+        return 0;
+    }
+    uint64_t cavail = avail - cpus_off;
+    if (cavail < 8) return 0;
+    uint32_t nprop = le32(cpus), nchild = le32(cpus + 4);
+    if (nprop > 4096 || nchild > 4096) return 0;
+    uint64_t off = 8;
+    for (uint32_t k = 0; k < nprop; k++) {
+        if (off + 36 > cavail) return 0;
+        uint32_t sz = le32(cpus + off + 32) & 0x7fffffff;
+        off += 36;
+        if (sz > cavail - off) return 0;
+        off += (sz + 3) & ~3u;
+    }
+    int changed = 0;
+    uint32_t marked = 0;
+    for (uint32_t idx = 0; idx < nchild && off < cavail; idx++) {
+        uint8_t *node = cpus + off;
+        int dummy = 0;
+        uint64_t used = adt_walk(node, cavail - off, 0, &dummy, 0, 0);
+        if (!used) break;
+        uint64_t nspan = used;
+        uint32_t np = le32(node);
+        if (np > 4096) break;
+        uint64_t reg_off = 0, cpuid_off = 0, ct_off = 0, cid_off = 0, rename_ct = 0, rename_cid = 0;
+        uint32_t ct_size = 0;
+        int have_ct = 0, have_cid = 0;
+        uint64_t po = 8;
+        for (uint32_t k = 0; k < np; k++) {
+            if (po + 36 > nspan) break;
+            const char *pn = (const char *)(node + po);
+            uint32_t sz = le32(node + po + 32) & 0x7fffffff;
+            uint64_t vo = po + 36;
+            if (sz > nspan - vo) break;
+            if (memchr(pn, 0, 32)) {
+                if (!strcmp(pn, "reg") && sz == 4) reg_off = po;
+                else if (!strcmp(pn, "cpu-id") && sz == 4) cpuid_off = po;
+                else if (!strcmp(pn, "cluster-type")) { ct_off = po; ct_size = sz; have_ct = 1; }
+                else if (!strcmp(pn, "cluster-id") && sz == 4) { cid_off = po; have_cid = 1; }
+                else if (!strcmp(pn, "peripheral-frequency") && sz == 4) rename_ct = po;
+                else if (!strcmp(pn, "memory-frequency") && sz == 4) rename_cid = po;
+            }
+            po = vo + ((sz + 3) & ~3u);
+        }
+        int is_e = (int)idx >= cpu_perf;
+        uint32_t want_reg = (uint32_t)idx | (is_e ? 0x100u : 0u);
+        if (reg_off && le32(node + reg_off + 36) != want_reg) {
+            put_le32(node + reg_off + 36, want_reg);
+            changed++;
+        }
+        if (cpuid_off && le32(node + cpuid_off + 36) != idx) {
+            put_le32(node + cpuid_off + 36, idx);
+            changed++;
+        }
+        if (!have_ct && rename_ct) {
+            memset(node + rename_ct, 0, 32);
+            memcpy(node + rename_ct, "cluster-type", 12);
+            ct_off = rename_ct;
+            ct_size = 4;
+            have_ct = 1;
+            changed++;
+        }
+        if (have_ct && (ct_size == 1 || ct_size == 2 || ct_size == 4 || ct_size == 8)) {
+            uint32_t want = is_e ? (uint32_t)'E' : (uint32_t)'P';
+            uint8_t *vp = node + ct_off + 36;
+            int same = 1;
+            for (uint32_t b = 0; b < ct_size; b++)
+                if (vp[b] != (b < 4 ? (uint8_t)(want >> (8 * b)) : 0)) same = 0;
+            if (!same) {
+                for (uint32_t b = 0; b < ct_size; b++) vp[b] = b < 4 ? (uint8_t)(want >> (8 * b)) : 0;
+                changed++;
+            }
+        } else if (!cpu_diag) {
+            cpu_diag = 1;
+            fprintf(stderr, "hengevm: device tree: cpu%u has no cluster-type slot to mark\n", idx);
+        }
+        if (!have_cid && rename_cid) {
+            memset(node + rename_cid, 0, 32);
+            memcpy(node + rename_cid, "cluster-id", 10);
+            cid_off = rename_cid;
+            have_cid = 1;
+            changed++;
+        }
+        if (have_cid) {
+            uint32_t want = is_e ? 1u : 0u;
+            if (le32(node + cid_off + 36) != want) {
+                put_le32(node + cid_off + 36, want);
+                changed++;
+            }
+        }
+        marked++;
+        off += used;
+    }
+    if (changed && !cpu_diag) {
+        cpu_diag = 1;
+        fprintf(stderr, "hengevm: device tree: CPU clusters: %u CPU node%s, CPUs 0-%d performance, %d-%d efficiency\n",
+                marked, marked == 1 ? "" : "s", cpu_perf - 1, cpu_perf, cpu_ncpus - 1);
+    }
+    return changed;
+}
+
 int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
     if (!is_dtb(b, avail)) return 0;
     uint32_t off_struct = be32(b + 8), off_strings = be32(b + 12);
@@ -990,6 +1115,15 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
 
 void hv_dt_fixup_set_display_corner(uint32_t radius) { display_corner_pending = radius; }
 
+void hv_dt_fixup_set_cpu_clusters(int ncpus, int perf) {
+    cpu_ready = 0;
+    cpu_ncpus_pending = cpu_perf_pending = 0;
+    if (ncpus < 1 || perf < 1 || perf >= ncpus) return;
+    cpu_ncpus_pending = ncpus;
+    cpu_perf_pending = perf;
+    cpu_ready = 1;
+}
+
 void hv_dt_fixup_set_display_identity(int enabled) {
     display_pending = enabled != 0;
     display_ready = 1;
@@ -1017,6 +1151,16 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     display_ready = 0;
     display_corner = display_corner_pending; /* 0 when no call: Apple's own value */
     display_corner_pending = 0;
+    cpu_ncpus = cpu_perf = 0;
+    cpu_diag = 0;
+    if (cpu_ready) {
+        cpu_ready = 0;
+        if (cpu_perf_pending > 0 && cpu_perf_pending < cpu_ncpus_pending) {
+            cpu_ncpus = cpu_ncpus_pending;
+            cpu_perf = cpu_perf_pending;
+        }
+        cpu_ncpus_pending = cpu_perf_pending = 0;
+    }
     patch_real = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = identity_logged = 0;
     kernel_entered = 0;
@@ -1107,12 +1251,15 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
         if (cut_h && cut_w) want_island_pt = (cut_h + 1) / 2;
     }
     active = want_name[0] || want_model[0] || want_soc[0] || want_board[0] || want_island_pt ||
-             want_display_keys || have_identity;
+             want_display_keys || have_identity || cpu_perf > 0;
     if (active) {
         started = now();
         fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\", chip \"%s\", board \"%s\")\n",
                 want_name[0] ? want_name : "-", want_model[0] ? want_model : "-", want_soc[0] ? want_soc : "-",
                 want_board[0] ? want_board : "-");
+        if (cpu_perf > 0)
+            fprintf(stderr, "hengevm: device tree: CPU clusters: CPUs 0-%d performance, %d-%d efficiency\n",
+                    cpu_perf - 1, cpu_perf, cpu_ncpus - 1);
     }
     return active;
 }
@@ -1347,6 +1494,10 @@ static int patch_final(int finalize) {
         int ch = adt_patch(ram + final_off, bound, bound, &span, finalize || !kernel_entered,
                            finalize || (!kernel_entered && ready));
         if (ch < 0) return 0;
+        {
+            int cch = patch_cpu_clusters(ram + final_off, span);
+            if (cch > 0) ch += cch;
+        }
         /* A grown tree is longer than the length boot_args published: publish the new length
            there too, or the kernel copies a tree missing its tail. Checked every poll, so a
            value iBoot wrote from before the move is put right again. A length already at least
@@ -1433,6 +1584,10 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
     n_final_len_offs = 0;
     final_span = span;
     final_adt = adt;
+    if (adt) {
+        int cch = patch_cpu_clusters(b, span);
+        if (cch > 0) n += cch;
+    }
     fprintf(stderr, "hengevm: device tree: holding the final tree at RAM +%llx (%llu bytes, %s)\n",
             (unsigned long long)offset, (unsigned long long)len, adt ? "Apple ADT" : "FDT");
     if (!cpus_logged) { /* read-only look at what iBoot built, once, after the identity is in */
