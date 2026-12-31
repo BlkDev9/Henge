@@ -939,16 +939,18 @@ void hv_tr_lock(HvMachine *m, int owner) {
     uint64_t w0 = m->stats_interval ? mach_absolute_time() : 0;
     uint32_t who = m->stats_interval ? __atomic_load_n(&m->tr_owner, __ATOMIC_RELAXED) : 0;
     int got = 0;
-    /* Brief user-space spin before falling back to syscalls when another CPU is mid-publish. */
-    for (int spin = 1; spin <= 128 && !got; spin++) {
+    /* User-space spin while another CPU is mid-publish or mid-chain. No sched_yield() on the way:
+       a publish or chain holds the lock for under a microsecond, while the stats of the 174 s
+       desktop interval showed waits averaging ~0.35 ms for ~1.3K collisions/s (held 2.7% of a CPU,
+       waited 46%): the yield gave the vCPU thread's core away for a whole quantum, far longer
+       than the section it waited for. Spin with trylock for tens of microseconds instead; a
+       holder that is really parked (the worker placing, an eviction, a flush) is waited for in
+       the kernel. */
+    for (int spin = 0; spin < 4096 && !got; spin++) {
 #if defined(__aarch64__)
         __asm__ volatile("yield");
 #endif
-        if ((spin & 7) == 0) got = pthread_mutex_trylock(&m->tr_mu) == 0;
-    }
-    for (int y = 0; y < 8 && !got; y++) {
-        sched_yield();
-        got = pthread_mutex_trylock(&m->tr_mu) == 0;
+        if ((spin & 7) == 7) got = pthread_mutex_trylock(&m->tr_mu) == 0;
     }
     if (!got) pthread_mutex_lock(&m->tr_mu);
     if (m->stats_interval) {

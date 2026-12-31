@@ -6,6 +6,25 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The translation lock spins instead of yielding, so a collision no longer costs a scheduling quantum
+- The 174 s interval of the 2026-12-31 field log (build `fb7d95de8197`, iPad16,3 iPadOS 27.3, macOS 15
+  guest Mac14,2, 3 CPUs, 2048 MB RAM) had `translation lock 1317/s 46.0% of one CPU` while the lock's
+  own holds were `publish 1.4%`, `chain 1.3%` of one CPU: collisions were 1.3–2.3% of ~70K lock
+  takes/s, and the lock was held only ~0.3 us on average. The wait was the waiter: `hv_tr_lock`
+  (`core/dispatch.c`) gave up its 128-`yield` spin and called `sched_yield()` up to 8 times before
+  retrying, and on the vCPU thread that hands the core over for a whole scheduling quantum (~0.35 ms
+  per collision: `other 0.3 ms`, `publish 0.37 ms`, `chain 0.40 ms` average).
+- `hv_tr_lock` now spins with `pthread_mutex_trylock` every 8 yields for up to 4096 iterations (about
+  512 tries, tens of microseconds) before falling back to `pthread_mutex_lock`; the `sched_yield()`
+  loop is gone. A holder that is really parked (the async worker placing, an eviction, a flush) is
+  still waited for in the kernel. The publish, chain, retire, revive, invalidate, flush, evict and
+  image lock users are unchanged.
+- Verified on the build Mac: `test_jit` (13 programs x 2 seeds, 361 blocks, includes
+  `test_worker_place_lock`), `test_workload` (16 checks), `test_boot27` (45 checks), `test_exc` (110
+  checks), `test_mmu` (511 checks), `test_trans_cache` all pass; `make ios-sim-lib IOS_STUBS=1`
+  builds. Not booted in a guest: the next `--stats` `translation lock` line is what says whether the
+  waits drop from 46% to the lock's own ~2.7% hold time.
+
 ### The kva histogram now answers the window question in the periodic stats
 - Issue #2's window instruments both collected on the device, but only one of them was readable
   there: the simulated window's maps/unmaps stream in the stats (`core/dispatch.c`), while the kva
