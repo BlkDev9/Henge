@@ -441,6 +441,56 @@ int main(void) {
         if (cpu.asid_cid[7] != cid) printf("  FAIL big range dropped the whole address space\n"), failures++;
     }
 
+    /* An all-ASID TLBI of one page, and of a big range, drops the targets in each live address space's
+       cached code pages only: every space keeps its id, and the pages and address spaces outside the
+       TLBI keep their targets (xnu's VAALE1IS/VAAE1IS name nearly every single-page unmap). */
+    {
+        hv_cpu_reset(&cpu, &m);
+        cpu.tcr_el1 = 0;
+        uint64_t ra = alloc_table(), rb = alloc_table();
+        static const uint64_t vas[3] = {0x200004010ull, 0x200008010ull, 0x200004020ull}; /* page P, page Q, P again */
+        static HvBlock fake[3];
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sa = cpu.ijc_salt[0], cida = cpu.asid_cid[0x31];
+        for (int i = 0; i < 2; i++) { /* P and Q in space A */
+            fake[i] = (HvBlock){.va = vas[i], .flags = 0, .code = (uint32_t *)(uintptr_t)(0x1234 + i)};
+            hv_ijc_fill(&cpu, &fake[i]);
+        }
+        cpu.ttbr0_el1 = rb | 0x32ull << 48;
+        hv_ijc_switch(&cpu);
+        uint64_t sb = cpu.ijc_salt[0], cidb = cpu.asid_cid[0x32];
+        fake[2] = (HvBlock){.va = vas[2], .flags = 0, .code = (uint32_t *)(uintptr_t)0x1238};
+        hv_ijc_fill(&cpu, &fake[2]); /* P in space B */
+        uint64_t *tab = m.percpu[0].ijc;
+        hv_ijc_drop_va(&cpu, 0x200004010ull, -1);
+        checks += 5;
+        if (hv_ijc_lookup(tab, vas[0] ^ sa)) printf("  FAIL all-ASID page TLBI kept space A's target in the page\n"), failures++;
+        if (hv_ijc_lookup(tab, vas[1] ^ sa) == NULL) printf("  FAIL all-ASID page TLBI dropped space A's target in another page\n"), failures++;
+        if (hv_ijc_lookup(tab, vas[2] ^ sb)) printf("  FAIL all-ASID page TLBI kept space B's target in the page\n"), failures++;
+        if (cpu.asid_cid[0x31] != cida || cpu.asid_cid[0x32] != cidb) printf("  FAIL all-ASID page TLBI gave the spaces new ids\n"), failures++;
+        if (cpu.ijc_salt[0] != sb) printf("  FAIL all-ASID page TLBI started the user half over\n"), failures++;
+
+        /* A big all-ASID range: both spaces lose what is in it, and keep what is past it. */
+        uint64_t rin = 0x204000010ull, rout = 0x210000020ull; /* 0x200000000 + 64 MB, and past 128 MB */
+        HvBlock ba = {.va = rin, .flags = 0, .code = (uint32_t *)(uintptr_t)0x2000};
+        HvBlock bb = {.va = rin + 0x8000, .flags = 0, .code = (uint32_t *)(uintptr_t)0x2010};
+        HvBlock ca = {.va = rout, .flags = 0, .code = (uint32_t *)(uintptr_t)0x2020};
+        hv_ijc_fill(&cpu, &ba); /* B: in the range */
+        cpu.ttbr0_el1 = ra | 0x31ull << 48;
+        hv_ijc_switch(&cpu);
+        sa = cpu.ijc_salt[0];
+        hv_ijc_fill(&cpu, &bb); /* A: in the range */
+        hv_ijc_fill(&cpu, &ca); /* A: past it */
+        hv_ijc_drop_range(&cpu, 0x200000000ull, 128ull << 20, -1);
+        checks += 5;
+        if (hv_ijc_lookup(tab, bb.va ^ sa)) printf("  FAIL all-ASID range kept space A's target in it\n"), failures++;
+        if (hv_ijc_lookup(tab, ca.va ^ sa) == NULL) printf("  FAIL all-ASID range dropped space A's target past it\n"), failures++;
+        if (hv_ijc_lookup(tab, ba.va ^ sb)) printf("  FAIL all-ASID range kept space B's target in it\n"), failures++;
+        if (cpu.asid_cid[0x31] != cida || cpu.asid_cid[0x32] != cidb) printf("  FAIL all-ASID range gave the spaces new ids\n"), failures++;
+        if (cpu.ijc_salt[0] != sa) printf("  FAIL all-ASID range started the user half over\n"), failures++;
+    }
+
     /* EL1 at a low VA (iBootStage1/2 run at 0x700...): the branch cache keeps its entries in the EL1 tables under
        the kernel salt, even though bit 55 of the VA is clear; resolving, dropping by VA, by range and on a code
        change all take that half too. */

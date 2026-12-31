@@ -6,6 +6,29 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### All-ASID TLBIs drop the named pages' cached targets, not the whole user branch cache
+- xnu invalidates nearly every single-page unmap with VAALE1IS/VAAE1IS (every address space), and big
+  unmaps with the range forms. `core/mmu.c`'s `ijc_drop_va` and `hv_ijc_drop_range` answered an ASID of
+  -1 by starting the whole user half of the indirect-branch cache over (`hv_ijc_reset(cpu, 0)`): every
+  address space got a new id, every other page's cached targets and hints went, and each process
+  translated again the next time it ran. A single-page drop needed only a hit in the 16-bit hashed page
+  filter (most of them collisions with pages that hold no target), so busy desktop work could do it
+  hundreds of times a second (`reset_why[5]`).
+- Now the named page, or the range's code pages, are cleared in each live address space instead:
+  `ijc_clear_user_page` and the range loop walk the ASIDs given ids (`live_cids`, each once, from
+  `asid_log`, the same way `hv_ijc_drop_code_page` does) and clear the page under each id's salt only
+  where the `(id, page)` set (`ucode_has`) says that space cached a target there. The address spaces
+  keep their ids and their targets elsewhere. The range path's per-chunk scan is bounded by the hashed
+  page filter: past 4096 candidate probes, or when the ASID log ran over (`nasid_log > HV_ASID_LOG`,
+  or a range of 8 GB+ with any cached chunk), it still falls back to the old whole-space/whole-half
+  drop. `hv_ijc_drop_range` now bumps the return generation for an all-ASID range too (it returned
+  before `ret_user_drop_local`; single-page all-ASID drops already bumped the global generation).
+- `tests/test_mmu.c`: two address spaces with targets in the same page and in another page, then an
+  all-ASID page TLBI and an all-ASID 128 MB range TLBI: the named pages lose their targets in both
+  spaces, the other page keeps its target, the ids and the user half stay (511 checks, 0 failures).
+  Also passed on the build Mac: `test_jit`, `test_jit_image`, `test_trans_cache`, `test_boot27`,
+  `test_exc`, `test_workload`, `test_mem`, and `make ios-sim-lib IOS_STUBS=1`. Not booted in a guest.
+
 ### Emitted code is smaller: shared thunks for the hot sequences, word-sized constants, wider groups, and a density harness that sees the real cross-page exits
 - **`HV_OUTLINE` (mask, default 15, in the Translation section): the four hot sequences every
   block of a kind carried now branch to shared thunks at the start of its 1 MB chunk.**

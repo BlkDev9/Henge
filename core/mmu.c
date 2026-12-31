@@ -1254,6 +1254,50 @@ static void page_ret_drop_local(HvCpu *cpu, uint64_t va, int asid, int el1_code)
     if (!((va >> 55) & 1)) ret_user_drop_local(cpu, asid);
 }
 
+/* The user ids of the spaces that may hold cached targets, each once. Returns how many, or -1
+   when the log of ASIDs given ids since the last reset ran over (not every space is known). */
+static int live_cids(HvCpu *cpu, uint32_t *cid) {
+    if (cpu->nasid_log > HV_ASID_LOG) return -1;
+    int n = 0;
+    for (uint32_t k = 0; k < cpu->nasid_log; k++) {
+        uint16_t asid = cpu->asid_log[k];
+        int seen = 0;
+        for (uint32_t j = 0; j < k && !seen; j++) seen = cpu->asid_log[j] == asid;
+        if (seen) continue;
+        uint32_t c = cpu->asid_cid[asid];
+        if (c) cid[n++] = c;
+    }
+    return n;
+}
+
+/* An all-ASID TLBI of one user page: drop that page's cached targets in each live space, not the
+   whole user half. xnu sends VAALE1IS/VAAE1IS for nearly every single-page unmap, and a hit in
+   the hashed page filter (most of them a collision: the filter keeps 16 bits of the page number)
+   started every user half over -- every space a new id, every other page's targets gone, and each
+   process translating again the next time it ran. The (id, page) set says which spaces hold a
+   target in the page. Returns how many were cleared, or -1 when the live ids are not all known
+   (the caller starts the user half over, or leaves it to this CPU when it is another's). */
+static int ijc_clear_user_page(HvCpu *cpu, uint64_t page, int remote) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return 0;
+    if (current_asid(cpu) < 0) { /* no ASIDs: a switch gives a new id, so only the current space is live */
+        uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+        if (!cid || !ucode_has(p, cid, page)) return 0;
+        ijc_clear_page(cpu, page, 0, (uint64_t)cid << 48, !remote);
+        return 1;
+    }
+    uint32_t cid[HV_ASID_LOG];
+    int n = live_cids(cpu, cid);
+    if (n < 0) return -1;
+    int cleared = 0;
+    for (int k = 0; k < n; k++)
+        if (ucode_has(p, cid[k], page)) {
+            ijc_clear_page(cpu, page, 0, (uint64_t)cid[k] << 48, !remote);
+            cleared++;
+        }
+    return cleared;
+}
+
 /* The page may hold cached branch targets even if its TLB entry is gone: forget
    them, if the filters say it has any. */
 /* remote: another CPU doing it (hv_tlbi_drop_remote_va): returns 0 instead of
@@ -1268,29 +1312,36 @@ static int ijc_drop_va(HvCpu *cpu, uint64_t va, int asid, int remote) {
        with the kernel salt, even though the VA's bit 55 is clear. */
     int low_el1 = !kernel && p && p->low_el1 && (p->ijc_pages[1][h >> 6] >> (h & 63) & 1);
     if (m && p) {
+        uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (asid >= 0 && asid < 65536) ? (uint64_t)cpu->asid_cid[asid] << 48 : 0;
         int drop = 0;
         if (kernel) {
             uint32_t k = hv_ijc_key(va, cpu->ijc_salt[1]);
             drop = p->ijc_keyed[k >> 6] >> (k & 63) & 1;
-        } else if (asid < 0) { /* every address space: any process's targets in the page count */
-            drop = p->ijc_pages[0][h >> 6] >> (h & 63) & 1;
-        } else {
+        } else if (asid >= 0) {
             /* A page no process cached a target in has nothing to drop: the hashed page filter
                answers that without the (id, page) probe, and macOS 27 sends tens of thousands of
                these a second, nearly all of them data. */
-            uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
-            drop = (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) && (salt >> 48) && ucode_has(p, (uint32_t)(salt >> 48), va);
+            drop = (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) && (salt >> 48) && ucode_has(p, (uint32_t)(salt >> 48), page);
         }
         if (low_el1) {
             m->stats.reset_why[3]++;
             ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
         }
-        if (drop) {
-            if (remote && !kernel && asid < 0) return 0;
+        if (!kernel && asid < 0) { /* every address space: each live space's targets in the page */
+            if (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) {
+                int cleared = ijc_clear_user_page(cpu, page, remote);
+                if (cleared < 0) {
+                    if (remote) return 0;
+                    m->stats.reset_why[5]++;
+                    hv_ijc_reset(cpu, 0);
+                } else if (cleared) {
+                    m->stats.reset_why[2]++;
+                }
+            }
+        } else if (drop) {
             m->stats.reset_why[kernel ? 3 : 2]++;
             if (kernel) ijc_clear_page(cpu, page, 1, cpu->ijc_salt[1], !remote);
-            else if (asid < 0) m->stats.reset_why[5]++, hv_ijc_reset(cpu, 0); /* every address space: their slots differ, so start the user half over */
-            else ijc_clear_page(cpu, page, 0, current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48, !remote);
+            else ijc_clear_page(cpu, page, 0, salt, !remote);
         }
     }
     return 1;
@@ -1384,48 +1435,85 @@ void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid) {
     if (!m) return;
     if (len && !((va >> 55) & 1) && cpu->pc_state && cpu->pc_state->low_el1)
         ijc_drop_low_el1_range(cpu, va, len);
-    if (asid < 0) { /* every address space */
-        m->stats.reset_why[5]++;
-        hv_ijc_reset(cpu, 0);
-        return;
-    }
     ret_user_drop_local(cpu, asid);
-    uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
-    uint32_t cid = (uint32_t)(salt >> 48);
-    if (!cid) return; /* nothing cached for it */
-    uint64_t first = va >> HV_TLB_PAGE_BITS, last = (va + len - 1) >> HV_TLB_PAGE_BITS;
-    {   /* nothing cached in the chunks the range covers: nothing to drop */
-        uint64_t c0 = va >> 25, c1 = (va + len - 1) >> 25;
-        int any = c1 - c0 >= 255;
-        for (uint64_t c = c0; !any && c <= c1; c++)
-            any = cpu->pc_state->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1;
-        if (!any) {
-            if (m->stats_interval) m->stats.range_spared++;
-            return;
+    HvPerCpu *p = cpu->pc_state;
+    if (!p) return;
+    uint32_t cids[HV_ASID_LOG];
+    int ncid = 0;
+    if (asid < 0) { /* every address space: each live space's targets in the range */
+        if (current_asid(cpu) < 0) {
+            uint32_t cid = (uint32_t)(cpu->ijc_salt[0] >> 48);
+            if (cid) cids[ncid++] = cid;
+        } else {
+            ncid = live_cids(cpu, cids);
+            if (ncid < 0) {
+                m->stats.reset_why[5]++;
+                hv_ijc_reset(cpu, 0);
+                return;
+            }
         }
+    } else {
+        uint64_t salt = current_asid(cpu) < 0 ? cpu->ijc_salt[0] : (uint64_t)cpu->asid_cid[asid] << 48;
+        uint32_t cid = (uint32_t)(salt >> 48);
+        if (cid) cids[ncid++] = cid;
+    }
+    if (!ncid) return; /* nothing cached for any of them */
+    uint64_t first = va >> HV_TLB_PAGE_BITS, last = (va + len - 1) >> HV_TLB_PAGE_BITS;
+    uint64_t c0 = va >> 25, c1 = (va + len - 1) >> 25;
+    int wide = c1 - c0 >= 255; /* the chunk bits wrap at 8 GB */
+    /* Nothing cached in the chunks the range covers, in any of the spaces: nothing to drop */
+    uint64_t n = 0;
+    int any = 0;
+    for (int k = 0; k < ncid; k++) {
+        uint32_t cid = cids[k];
+        if (wide) { /* a range of 8 GB or more covers every chunk bit: any set bit may be in it */
+            for (int w = 0; w < 4 && !any; w++) any = p->cid_chunks[cid][w] != 0;
+            continue;
+        }
+        for (uint64_t c = c0; c <= c1 && n <= 4096; c++)
+            if (p->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1) {
+                uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
+                for (uint64_t pg = a; pg <= b; pg++) { /* the hashed page filter: what the (id, page) probes will cost */
+                    uint32_t h = (uint32_t)pg & 0xffff;
+                    if (p->ijc_pages[0][h >> 6] >> (h & 63) & 1) {
+                        any = 1;
+                        if (++n > 4096) break;
+                    }
+                }
+            }
+    }
+    if (!any) {
+        if (m->stats_interval) m->stats.range_spared++;
+        return;
     }
     /* Page by page, but only in the range's 32 MB chunks that hold cached targets (a big unmapping, a heap or a
-       file, mostly holds none); past 4096 such pages, scanning costs more than the cold start: drop the address space. */
-    uint64_t c0 = va >> 25, c1 = (va + len - 1) >> 25, n = 0;
-    int wide = c1 - c0 >= 255; /* the chunk bits wrap at 8 GB */
-    for (uint64_t c = c0; !wide && c <= c1 && n < 4096; c++)
-        if (cpu->pc_state->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1) {
-            uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
-            n += b - a + 1;
+       file, mostly holds none); past 4096 probes, scanning costs more than the cold start: drop the whole
+       address space (or, for every address space, the user half). */
+    if (wide || n > 4096) {
+        if (asid < 0) {
+            m->stats.reset_why[5]++;
+            hv_ijc_reset(cpu, 0);
+        } else {
+            if (m->stats_interval) m->stats.ijc_reset_kind[3]++;
+            hv_ijc_drop_asid(cpu, (uint16_t)asid);
         }
-    if (wide || n >= 4096) {
-        if (m->stats_interval) m->stats.ijc_reset_kind[3]++;
-        hv_ijc_drop_asid(cpu, (uint16_t)asid);
         return;
     }
-    for (uint64_t c = c0; c <= c1; c++) {
-        if (!(cpu->pc_state->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1)) continue;
-        uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
-        for (uint64_t p = a; p <= b; p++)
-            if (ucode_has(cpu->pc_state, cid, p << HV_TLB_PAGE_BITS)) {
-                m->stats.reset_why[2]++;
-                ijc_clear_page(cpu, p << HV_TLB_PAGE_BITS, 0, salt, 1);
+    for (int k = 0; k < ncid; k++) {
+        uint32_t cid = cids[k];
+        uint64_t salt = (uint64_t)cid << 48;
+        for (uint64_t c = c0; c <= c1; c++) {
+            if (!(p->cid_chunks[cid][(c & 255) >> 6] >> (c & 63) & 1)) continue;
+            uint64_t a = c << 11 > first ? c << 11 : first, b = ((c + 1) << 11) - 1 < last ? ((c + 1) << 11) - 1 : last;
+            for (uint64_t pg = a; pg <= b; pg++) {
+                uint32_t h = (uint32_t)pg & 0xffff;
+                if (!(p->ijc_pages[0][h >> 6] >> (h & 63) & 1)) continue;
+                if (ucode_has(p, cid, pg << HV_TLB_PAGE_BITS)) {
+                    m->stats.reset_why[2]++;
+                    ijc_clear_page(cpu, pg << HV_TLB_PAGE_BITS, 0, salt, 1);
+                }
             }
+        }
     }
 }
 

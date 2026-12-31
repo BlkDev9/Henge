@@ -91,6 +91,17 @@ struct RootView: View {
     /// Whether the page on screen has landed: false while the tab switch's fade and
     /// arrival spring are still running, so a page's numeric readings (the Settings
     /// rows, as the Details page's own) only roll once the page has settled.
+    /// A close's pages arriving: while the session is up, the on page's settle is held at
+    /// its start (the tab switch's 0.9), and the close's reveal releases it — the same
+    /// settle a tab switch arrives with, on the zoom's own length, so the page settles as
+    /// the preview shrinks home into the hero and is in place when the picture lands. Set
+    /// unseen (the page is hidden behind the session) when a close begins; released at the
+    /// reveal.
+    @State private var arriveHeld = false
+    /// Picks the settle's curve while a close's flight is under way: the tab switch's
+    /// arrive spring everywhere else, the close's own (`DeskMotion.closeArrive`) here, so
+    /// the settle completes with the preview's landing. Cleared when the flight clears.
+    @State private var closeArriving = false
     @State private var pageSettled = true
     @State private var pageSettle: Task<Void, Never>?
     /// Bumped when the chosen tab's pill is pressed again: the page pops back to its top
@@ -300,7 +311,7 @@ struct RootView: View {
         .onPreferenceChange(PreviewFrameKey.self) { frames in
             // Where the hero pictures sit: the start's flying copy leaves from exactly
             // these rectangles. Frames are kept for Macs that are off screen.
-            for (id, frame) in frames where frame.width > 0 { previewStore.frames[id] = frame }
+            for (id, frame) in frames where frame.width > 0 { previewStore.note(id, frame) }
         }
         // The pill's choice switches the page, but not at once: the page leaving fades
         // to nothing first, and the chosen one arrives the moment it has (`switchPage`).
@@ -422,12 +433,21 @@ struct RootView: View {
         guard let mac = running, !sessionDown else { return }
         guard !reduceMotion, previewStore[mac.id] != nil,
               let picture = MacPreview.image(for: mac) else {
+            previewStore.tracking = false
+            // The pages' arrival is wound back while they are still hidden, and released
+            // once the fade has begun, so the page fades in settling — the tab switch's
+            // own arrive spring here, no flight to settle with.
+            var held = Transaction()
+            held.disablesAnimations = true
+            withTransaction(held) { arriveHeld = true }
             running = nil
             // The page comes back as the session goes, even when there was no preview to
             // fly: a close that left `pageHidden` set hid every page behind it. Its size
             // is released here too, without animation, while the page is still hidden.
             pageScaled = false
             withAnimation(reduceMotion ? nil : DeskMotion.swap) { pageHidden = false }
+            settlePage()
+            Task { @MainActor in arriveHeld = false }
             return
         }
         // Under the session, which still covers the screen: unseen until it fades.
@@ -435,6 +455,13 @@ struct RootView: View {
         BootFlight.shared.mac = mac
         zoomOut = true
         BootFlight.shared.bounce = 1
+        // The copy follows the hero slot while the page behind it settles (the store
+        // publishes its frames only for a flight), and the pages' arrival is wound back
+        // while they are still hidden, to run on the reveal.
+        previewStore.tracking = true
+        var held = Transaction()
+        held.disablesAnimations = true
+        withTransaction(held) { arriveHeld = true; closeArriving = true }
         withAnimation(reduceMotion ? nil : DeskMotion.give) { sessionDown = true }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 200_000_000)
@@ -446,12 +473,17 @@ struct RootView: View {
             // it held down come back under the picture, and the page re-lays unseen.
             running = nil
             sessionDown = false
+            // The pages' arrival: the settle was wound back while they were hidden, and
+            // the release here runs it on the close's own curve — the same settle a tab
+            // switch arrives with, completing as the preview shrinks home into the hero.
+            arriveHeld = false
             // The zoom shrinks home over 0.32 s, on the sharp ease, with the page fading
-            // in behind.
+            // in behind it and settling into place as it lands.
             withAnimation(reduceMotion ? nil : DeskMotion.zoom) {
                 zoomOut = false
                 pageHidden = false
             }
+            settlePage()
             try? await Task.sleep(nanoseconds: 320_000_000)
             guard BootFlight.shared.mac?.id == mac.id else { return }
             // The close's bounce: the preview gives inward over an ease-out 0.2 s to 95%,
@@ -467,6 +499,10 @@ struct RootView: View {
             BootFlight.shared.mac = nil
             zoomOut = false
             BootFlight.shared.bounce = 1
+            // The settle is done and the copy is on the settled slot: the store stops
+            // publishing, and a later tab switch takes the tab switch's own curve again.
+            previewStore.tracking = false
+            closeArriving = false
         }
     }
 
@@ -541,6 +577,8 @@ struct RootView: View {
             }
         }
         guard BootFlight.shared.mac == nil else { return }
+        // No flight: nothing follows the slot (see `flyStart`).
+        previewStore.tracking = false
         let image = MacPreview.image(for: mac)
         guard !reduceMotion, image != nil, previewStore[mac.id] != nil else {
             // No preview to fly (or Reduce Motion): the session opens with its own fade-in.
@@ -589,6 +627,10 @@ struct RootView: View {
     /// to full, the page fading out and settling smaller behind, then the session under
     /// the black and the overlay cleared.
     private func flyStart(_ mac: VirtualMac) {
+        // A start's copy leaves from a frozen frame: the store stops publishing (a close
+        // may have left it tracking), so the page's fade-out and settle-behind cannot
+        // move the place the copy grows out of.
+        previewStore.tracking = false
         // The zoom's own curve, carried by the flip itself: the zoom's position, scale
         // and corners ride this transaction, and the animatable modifiers that draw the
         // scale and corners carry the same curve on their own changes too (`BootZoom`,
@@ -674,8 +716,11 @@ struct RootView: View {
                     // descriptions do not re-wrap mid-settle (`PageArrive`). Both are one
                     // `Animatable` progress. The settle follows `pageOn`, not the pill's
                     // choice: the page arriving is the one the screen has taken, once the
-                    // one leaving has gone.
-                    .modifier(PageArrive(t: pageOn == t ? 1 : 0, size: size))
+                    // one leaving has gone — and on a close the settle is held back until
+                    // the reveal (`arriveHeld`), then runs on the close's own curve, so the
+                    // page arrives as the preview shrinks home into it.
+                    .modifier(PageArrive(t: (pageOn == t && !arriveHeld) ? 1 : 0, size: size,
+                                         curve: closeArriving ? DeskMotion.closeArrive : DeskMotion.arrive))
             }
         }
         // The page is on only while it is the one shown and not fading out: `switchPage`
@@ -994,6 +1039,9 @@ struct RootView: View {
 struct PageArrive: ViewModifier, Animatable {
     var t: Double
     let size: CGSize
+    /// The settle's curve: the tab switch's arrive spring, or — on a close — the same
+    /// settle on the zoom's own length, so the page settles as the preview shrinks home.
+    var curve: Animation = DeskMotion.arrive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var animatableData: Double {
@@ -1013,7 +1061,7 @@ struct PageArrive: ViewModifier, Animatable {
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             // The same curve on the modifier that draws it, keyed to its own progress,
             // so the settle eases it whichever way the state flip arrives.
-            .animation(reduceMotion ? nil : DeskMotion.arrive, value: t == 1)
+            .animation(reduceMotion ? nil : curve, value: t == 1)
     }
 }
 
@@ -1051,8 +1099,20 @@ struct PageArrive: ViewModifier, Animatable {
 /// they are asked for. A state copy re-ran the whole root for every frame of a scroll to
 /// keep itself current; the flights need the frames at their own moment, not the root
 /// re-rendering for every scroll to hold them.
-final class PreviewFrameStore {
+///
+/// A close is the one flight whose target moves under it: the page behind the shrinking
+/// copy settles into place, and the hero slot's reported rectangle moves a little every
+/// frame while it does. While `tracking` is on — a close's flight only — the writes
+/// publish, and the overlay follows the slot; at rest they land here silently.
+final class PreviewFrameStore: ObservableObject {
     var frames: [UUID: CGRect] = [:]
+    var tracking = false
+
+    func note(_ id: UUID, _ frame: CGRect) {
+        frames[id] = frame
+        if tracking { objectWillChange.send() }
+    }
+
     subscript(_ id: UUID) -> CGRect? { frames[id] }
 }
 
@@ -1065,7 +1125,10 @@ final class PreviewFrameStore {
 private struct BootZoomOverlay: View {
     @ObservedObject private var flight = BootFlight.shared
     let zoomOut: Bool
-    let frames: PreviewFrameStore
+    /// Observed only for a close's flight: the store publishes while the page behind the
+    /// shrinking copy settles, and this view follows the slot it lands in. At rest the
+    /// writes are silent.
+    @ObservedObject var frames: PreviewFrameStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1152,6 +1215,14 @@ private struct BootZoomOverlay: View {
                 .scaleEffect(flight.bounce)
                 .position(x: zoomOut ? screen.midX : start.midX,
                           y: zoomOut ? screen.midY : start.midY)
+                // The close's chase: while the page behind the shrinking copy settles into
+                // place, the hero slot's reported rectangle moves a little every frame, and
+                // each new target is chased on a short linear run — the zoom's own curve
+                // below carries the travel, this only follows the target, so the copy is on
+                // the settled slot the frame the settle ends and the hero picture takes its
+                // place without a jump. A start's copy leaves from a frozen frame (the
+                // store publishes for a close alone), so this never fires there.
+                .animation(reduceMotion ? nil : .linear(duration: 0.05), value: start)
                 // One motion, from the picture's place to the screen: the position, the
                 // scale and the corner all ride this one curve over 0.32 s.
                 // The picture's frame is fixed at its own size, so nothing re-lays itself

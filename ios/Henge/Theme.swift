@@ -665,6 +665,10 @@ enum DeskMotion {
     /// by the window's lower edge for a moment. Still a spring, and the one the
     /// title's blur takes (`DeskTitleBlur(active:)`), so the two resolve together.
     static var arrive: Animation { .spring(duration: 0.42, bounce: 0) }
+    /// The pages' arrival on a close: the tab switch's settle on the zoom's own 0.32 s, so
+    /// the page settles as the preview shrinks home into the hero, completing with the
+    /// landing instead of trailing after it.
+    static var closeArrive: Animation { .spring(duration: 0.32, bounce: 0) }
     /// Something answered a press or a toggle: quick, with a little give.
     static var press: Animation { .spring(.snappy, blendDuration: 0.08) }
     /// A panel the user asked for or dismissed: the screen's own furniture moving over.
