@@ -572,7 +572,18 @@ struct RootView: View {
                 BootFlight.shared.image = image
                 BootFlight.shared.mac = mac
                 BootFlight.shared.pressed = nil
-                flyStart(mac)
+                // The action's own start is under way: the press's recovery must not clear
+                // this flight while it runs (`startPending`).
+                startPending = true
+                // The copy takes the hero's place first — `zoomOut` still false, the same
+                // frame the no-press path takes — and the zoom picks up from it the next
+                // tick. Born with `zoomOut` already true, the copy would come in covering
+                // the screen with no zoom left to run: the flight's curve needs a render
+                // at the hero's own place to carry.
+                DispatchQueue.main.async {
+                    guard BootFlight.shared.mac?.id == mac.id else { return }
+                    flyStart(mac)
+                }
                 return
             }
         }
