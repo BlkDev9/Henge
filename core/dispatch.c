@@ -2422,7 +2422,7 @@ static void stop_the_world(HvCpu *cpu) {
                anchor was found. Here every CPU is parked and, after a full flush, the region is
                reset -- the one moment the previous boot's placed code can go back in at the offsets
                it was written at. */
-            hv_jit_image_due_stw(m);
+            hv_jit_image_due_stw(m, cpu);
             hv_tr_unlock(m);
         }
         if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);

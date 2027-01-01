@@ -8,6 +8,7 @@
 
 #include "mmu.h"
 #include "trans_cache.h"
+#include "jit_image.h"
 
 /* The page tables are walked from the translating CPU's own thread, with its current TTBR0 --
    the same context the block's fetch used -- so a walk here answers for the mapping the block
@@ -168,6 +169,10 @@ static int publish_anchor(HvMachine *m, uint64_t base, uint64_t top, int pinned)
                 (unsigned long long)(span >> 20), pinned ? " (dyld shared cache: pinned)" : "");
         pthread_mutex_unlock(&m->anchor_mu);
         anchor_cache_put(m, top - (1ull << HV_TLB_PAGE_BITS), base, span, (uint8_t)(pinned != 0));
+        /* The shared cache's records in the placed-code image waited for this anchor: the first
+           restore ran before any user mapping was anchored, so ask for their pass now (once a
+           boot). Other mappings' anchors are not asked for -- their blocks replay. */
+        if (pinned) hv_jit_image_user_anchor(m);
         return 1;
     }
     pthread_mutex_unlock(&m->anchor_mu);

@@ -518,8 +518,11 @@ typedef struct HvMachine {
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
     int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left. HV_FLUSH_EVICT: only room is needed */
     /* The placed-code image (HV_JIT_IMAGE, core/jit_image.c): asked once when this boot's text
-       anchor is found, done once at the next stop-the-world flush with every CPU parked. */
-    int image_asked, image_done;
+       anchor is found, done once at the next stop-the-world flush with every CPU parked.
+       image_pass2: the user blocks' second pass, asked once when the dyld shared cache's anchor
+       is published after that (their records need it, and it is not there yet at the text
+       anchor's flush). */
+    int image_asked, image_done, image_pass2;
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.

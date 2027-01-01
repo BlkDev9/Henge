@@ -6,6 +6,112 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A turn-over that finds room in the entry table moves nothing: the dropped plans' entries stay, plan-less
+- **What a turn-over cost was fixed, whatever it was dropping for.** The bench at device scale
+  (`build/bench_turnover`, 4M entries, 1.5 GB arena) read one at 70 ms -- pick 0, move 14, index
+  55: the compaction of the entry table and the index built again over it, with the cache's lock
+  held and every placing CPU waiting. A device multiplies that by its slower cores, its bandwidth
+  and the contention: the 150-520 ms stops, at every turn-over, whatever it was that filled.
+- But a turn-over asked for by the arena alone (the entry table had room) does not need a single
+  entry to leave the table. The victims' entries stay where they are, plan-less (`plan_len` 0,
+  `plan_off` marked dead), keeping their key: the lookup steps past them, a replay that draws one
+  translates the block as it already does for a plan it cannot parse, and a plan recorded again
+  for the same bytes appends after them, which is the entry the newest-match rule takes. Nothing
+  moves and the index stands: the drop costs the plan's bytes and the entry line the pick already
+  read. Measured: 2.4 ms a turn-over where the table had room, against 70 -- and over a session
+  of 26 of them at device scale, 3.7 ms the average.
+- The moving turn-over remains what runs when the entry table itself is full -- and it now also
+  purges every tombstone the light ones left as it moves, so they never pile up past the table's
+  own turn, and its memmove carries only live entries.
+- Two things read the lookup's answer differently now: `hv_trans_cache_find_key` steps past a
+  plan-less entry (a dropped key is gone, a metadata-only one still answers, and the newest entry
+  that actually holds a plan is the one a replay wants -- a dead newest no longer shadows an
+  older live plan under the same key), and the warm gate measures live entries, not the table's
+  count, which tombstones would have inflated.
+- The pick's scratch is shared and per thread now: the drop marks are bits (a byte an entry had
+  the pick, the spill walk and the move each reading eight times more memory than they needed,
+  and a calloc of a few MB faulted in at every turn-over), and each victim's run of bytes is
+  collected while the pick reads the entry anyway -- the move does not read the dropped entries
+  again. The fused shape this bench first measured (index built inside the move) went the other
+  way -- 80 ms against 70: the interleaved index writes break the memmove's streaming -- so the
+  two passes stay apart. `tests/bench_turnover.c` (and its `build/bench_turnover` rule) is the
+  bench that measured all of it; the log's phases are `pick`, `ring` (spill writes, off unless
+  HV_SPILL_DROPS) and `move+index`.
+
+### A warm boot faults in only the plans it asks for: the load does not read the file's plans
+- **The load's own validation faulted the whole file in.** A load maps the file's plans (a whole
+  file that covers the arena, or its arena mapped over the front of the room this boot asked for)
+  and reads none of it -- but it then parsed every plan to refuse a file that held one that does
+  not read as ours, and that walk touched every plan's page: a 90% full arena of a few million
+  plans is its 1.75 GB faulted in and read at the moment the guest's first picture is wanted --
+  the wallpaper's load, on the boot that already has a warm cache.
+- The parse is where the plan is asked for now (`core/trans_cache.c`,
+  `core/trans_cache.h`): `hv_trans_cache_plan` answers -1 for a plan that does not parse and the
+  replay translates that block, which is the answer it already gave a plan a turn-over dropped
+  while it was being read. The load still validates magic, version, fingerprint, counts, the
+  entries' offsets and the file's exact length; `arena_live` (the warm gate's measure) comes from
+  the records' own lengths, which the entries loop read anyway. The spill's lookups already read
+  their records this way.
+- `tests/test_trans_cache.c`'s corrupt-plan case now expects the new answer: the file loads, the
+  count holds, and the damaged plan reads back -1 (the replay skips it) instead of the file being
+  refused whole.
+
+### The user blocks' second pass: the image runs again once the dyld shared cache is anchored
+- **Every user block's record was refused at the one restore a boot does, and they all replayed**
+  (`core/jit_image.c`, `core/anchor.c`). The restore rides the text anchor's stop-the-world -- the
+  one moment the kernel slide is known, before any user code runs -- so `hv_map_anchor_lookup`
+  had no extent in the registry for a single user record: the check needs the mapping's anchor,
+  and none is published yet. The shared cache's blocks are the bulk of a warm boot's image, and
+  they all fell to their plans.
+- `hv_anchor_for_block` discovers a mapping's anchor the first time a block in it translates, and
+  the dyld shared cache's extent is the one that publishes **pinned** (`dyld_v1` found at its
+  base). That publish now asks for the image once more (`hv_jit_image_user_anchor`): the next
+  stop-the-world flush drops what has run since, and the restore runs again -- the records whose
+  mapping sits at the address it was recorded under go back too, the already-restored ones
+  included (the flush had dropped them). Once a boot: `HvMachine.image_pass2` gates it, and a
+  shared cache publishing twice (the same base) is one publish. Other user mappings' anchors are
+  not waited for -- their blocks replay, as they did.
+- `tests/test_jit_image.c` gained the case: an EL0 program recorded under a mapping anchor in the
+  registry, refused at the first restore with the registry empty (as it is at the text anchor's
+  flush), restored at the second once the anchor is back -- run again from the restored code with
+  nothing replayed, and a second publish asking for nothing.
+
+### An image from a smaller region comes back in a bigger one: the image's geometry is taken over
+- **A boot whose code-cache budget grew refused its own image whole.** The restore required the
+  region's geometry to be the one the image was written for -- capacity, segment size, count,
+  pinned tier, limit -- and a budget change sizes all of it differently: the 2026-01-01 log's
+  768 MB boot had written the image, the 1024 MB boot refused it ("another region's geometry")
+  and every block replayed for that boot and every one after it at the new size.
+- The restore now takes the image's geometry over (`core/jit_image.c`): the records' offsets are
+  addresses in the image's segment tiling (physical segment slots, the map and stamps beside
+  them), so that tiling, map and epochs are this boot's now, and reservations continue in it
+  until the next flush re-rings the region. The pinned tier's records move as a whole to this
+  boot's tier -- every word of a record (its parts, its chunk trampoline) by the same amount, so
+  the PC-relative branches within it keep their reach -- and new pin reservations continue past
+  them. Refused whole still: an image whose usable extent does not fit in this boot's, one whose
+  pinned tier is not this boot's size, and a tiling that is not one. The icache pass covers a
+  wrapped ring's whole extent now, where it covered the writer's position only.
+- The fingerprint was never the blocker: it covers the emitter's knobs and shape, not the region
+  size. `tests/test_jit_image.c` gained the case: an 8 MB region with a 1 MB pinned tier saves an
+  image of pinned blocks, a 16 MB boot takes it -- its own segment tiling differs -- restores the
+  blocks into its own pin tier at the shifted offsets, runs the image's tiling, and answers what
+  the recording boot answered with nothing replayed.
+
+### The image's restore check runs at the va it restores to, not at the last boot's pa
+- **Every record was refused because its bytes were hashed at the previous boot's physical
+  address** (`core/jit_image.c`). The check read the record's `pa` -- the address the recording
+  boot walked the block's page to -- and compared the bytes there. But guest RAM is rebuilt every
+  boot and iBoot lays the kernel at a different physical offset each time (the device tree's
+  length moves it: the 2026-01-01 log's boot_args differ by 40 bytes between boots), so the page
+  at that old address holds other bytes now: a boot whose image held 820239 records restored 1,
+  every one else "stale", clean shutdown included. The check now computes the slide first, walks
+  the record's va (`+slide`) through **this boot's** page tables with `hv_mmu_walk`, and hashes
+  the bytes at the pa this boot's walk returns. A fault of 8-15 (access or permission -- xnu ages
+  pages by clearing their access flag) still counts as mapped; only a translation fault (0-7) is
+  stale. The restore takes the flushing CPU (`hv_jit_image_due_stw(m, cpu)`,
+  `hv_jit_image_restore(m, cpu, path, fingerprint)`), whose tables the walk reads; the tests pass
+  it and hold under MMU-off identity as before.
+
 ### The placed-code image works again: the pinned tier's blocks are captured and restored, and one save writes one fingerprint
 - **The capture's order check refused every pinned block whenever the ring had not wrapped**
   (`core/jit_image.c`). A pinned block's words sit past the ring's words (`hv_jit_ring_words`),

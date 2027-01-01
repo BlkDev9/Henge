@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 struct HvMachine;
+struct HvCpu; /* in the prototypes, not prototype scope: a tag first seen there is another type than cpu.h's */
 
 /* The placed-code image: what the translation cache's plans only describe.
 
@@ -32,9 +33,13 @@ struct HvMachine;
    beside the translation cache as `<path>.jit`. Restore rides stop_the_world: the ask is posted
    when the boot's text anchor is found (host/legacy_vmm.c, the one moment the slide from the
    recording boot is known), the flush drops the boot's first blocks, and with every CPU parked
-   the image goes in. The whole file is refused when the emitter's fingerprint differs, when the
-   region's geometry (segment size, count, pinned tier, limit) is not what it was written for, or
-   when a record does not read as this build's -- the per-block checks then decide block by block.
+   the image goes in. The whole file is refused when the emitter's fingerprint differs or when a
+   record does not read as this build's -- the per-block checks then decide block by block. The
+   region's geometry is taken over from the image when this boot's differs by being bigger (a
+   larger budget sizes its segments differently): the image's segment tiling, map and epochs are
+   this boot's now, its pinned tier's records move as a whole to this boot's tier, and only an
+   image whose usable extent does not fit, or whose pinned tier is not this boot's size, is
+   refused whole.
 
    Captured only while HV_JIT_IMAGE is on, off unless asked in the core build and on in the app's
    Engine settings; the file it writes is as large as the code cache was live, bounded by
@@ -48,16 +53,26 @@ struct HvMachine;
 int hv_jit_image_save(struct HvMachine *m, const char *path, uint64_t fingerprint);
 
 /* Put the image back: the stop-the-world hook's work, exposed for the tests, which call it after
-   their own flush with every CPU (there are none) parked. Every block is checked against the page
-   it was made from; a block that does not match is left to its plan. */
-int hv_jit_image_restore(struct HvMachine *m, const char *path, uint64_t fingerprint);
+   their own flush with every CPU (there are none) parked. `cpu` is the flushing CPU, whose tables
+   the records' VAs are walked through: a record is checked against the page at the va it runs at
+   this boot, not the one it was made at last boot; a block that does not match is left to its
+   plan. */
+int hv_jit_image_restore(struct HvMachine *m, struct HvCpu *cpu, const char *path, uint64_t fingerprint);
 
-/* Ask for the restore: posted once the boot's text anchor is known. The stop-the-world hook
-   (below) does the work at the next flush, with every CPU parked. */
+/* Ask for the restore: posted once the boot's text anchor is found (host/legacy_vmm.c). The
+   stop-the-world hook (below) does the work at the next flush, with every CPU parked. */
 void hv_jit_image_ask(struct HvMachine *m);
 
+/* Ask again for the user blocks: posted once, when the dyld shared cache's anchor is published
+   (core/anchor.c) after the first restore has run. Their records were refused there for want of
+   it -- the check needs the mapping's anchor, and at the text anchor's flush no user mapping is
+   anchored yet. The next stop-the-world flush runs the image once more; the records whose
+   mapping sits at the address it was recorded under go back too. */
+void hv_jit_image_user_anchor(struct HvMachine *m);
+
 /* stop_the_world's hook, after hv_flush_blocks with the translation lock held: when the anchor
-   has been found and the ask is pending, restore the image. Returns 1 when it ran. */
-int hv_jit_image_due_stw(struct HvMachine *m);
+   has been found and the ask is pending, restore the image. Returns 1 when it ran. `cpu` is the
+   flushing CPU, whose tables the walk uses. */
+int hv_jit_image_due_stw(struct HvMachine *m, struct HvCpu *cpu);
 
 #endif /* HENGEVM_JIT_IMAGE_H */
