@@ -576,19 +576,22 @@ struct RootView: View {
                 BootFlight.shared.pressed = nil
                 BootFlight.shared.bounce = 1
             } else {
+                // The page may still be settling from a close the start interrupted: the
+                // copy's frame is measured on the hero, and only a hero at rest measures
+                // true. The give is stale by the time the page is home, though — a hero's
+                // picture held at its bottom for a third of a second reads as the preview
+                // sitting low — so while the settle runs, the picture rises back to full
+                // and the copy takes a full-size place. On a resting page the give is
+                // fresh, and the zoom picks up from its bottom as designed.
+                if !pageResting {
+                    withAnimation(reduceMotion ? nil : DeskMotion.recover) {
+                        BootFlight.shared.bounce = 1
+                    }
+                }
                 // The action's own start is under way: the press's recovery must not clear
                 // this flight while it runs (`startPending`).
                 startPending = true
                 Task { @MainActor in
-                    // The page may still be settling from a close the start interrupted:
-                    // the copy's frame is measured on the hero, and only a hero at rest
-                    // measures true — a mid-settle start is what drifted the zoom off its
-                    // slot. The hero's own picture gives and settles under the finger
-                    // meanwhile, exactly as before; the copy takes its place when the page
-                    // is home. Born with `zoomOut` already true, the copy would come in
-                    // covering the screen with no zoom left to run: the flight's curve
-                    // needs a render at the hero's own place to carry, so the copy's turn
-                    // ends before the zoom's begins.
                     while !pageResting, !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 33_000_000)
                     }
@@ -597,6 +600,10 @@ struct RootView: View {
                     BootFlight.shared.image = MacPreview.image(for: mac)
                     BootFlight.shared.mac = mac
                     BootFlight.shared.pressed = nil
+                    // Born with `zoomOut` already true, the copy would come in covering
+                    // the screen with no zoom left to run: the flight's curve needs a
+                    // render at the hero's own place to carry, so the copy's turn ends
+                    // before the zoom's begins.
                     try? await Task.sleep(nanoseconds: 33_000_000)
                     guard BootFlight.shared.mac?.id == mac.id else { return }
                     flyStart(mac)
@@ -1190,7 +1197,13 @@ private struct BootZoomOverlay: View {
                 let innerWidth = start.width - 2 * band
                 let innerHeight = start.height - 2 * band
                 let innerCorner = max(PreviewBezel.corner(for: start.width) - band, 0)
-                let grow = max(screen.width / innerWidth, screen.height / innerHeight)
+                // The scale that covers the screen from the hero's own centre: the copy
+                // grows where the hero sits, never sliding to the screen's middle — a
+                // scrolled hero zooms from where it is, on the page and on the screen
+                // alike. The cover is the inner screen's own reach past both edges (the
+                // bezel outside it rides off with the frame), wherever the centre stands.
+                let grow = max(2 * max(start.midX, screen.width - start.midX) / max(innerWidth, 1),
+                               2 * max(start.midY, screen.height - start.midY) / max(innerHeight, 1))
                 ZStack {
                     Color.black
                     ZStack {
@@ -1241,8 +1254,11 @@ private struct BootZoomOverlay: View {
                 // of the give, a close's gives after the zoom has shrunk home. Scaled
                 // about the picture's centre, before it is placed.
                 .scaleEffect(flight.bounce)
-                .position(x: zoomOut ? screen.midX : start.midX,
-                          y: zoomOut ? screen.midY : start.midY)
+                // The copy's centre never moves: the zoom is a scale about the hero's own
+                // place, overflowing the screen wherever the hero sits relative to it. A
+                // centre that travelled to the screen's middle is what made a scrolled
+                // hero's zoom read as flying from the top of the page.
+                .position(x: start.midX, y: start.midY)
                 // The close's chase: while the page behind the shrinking copy settles into
                 // place, the hero slot's reported rectangle moves a little every frame, and
                 // each new target is chased on a short linear run — the zoom's own curve
@@ -1254,8 +1270,8 @@ private struct BootZoomOverlay: View {
                 // whole flight shifted. `tracking` is a close's flight alone.
                 .animation(reduceMotion || zoomOut || !frames.tracking
                            ? nil : .linear(duration: 0.05), value: start)
-                // One motion, from the picture's place to the screen: the position, the
-                // scale and the corner all ride this one curve over 0.32 s.
+                // One motion, from the picture's place to the screen: the scale and the
+                // corner ride this one curve over 0.32 s, about the hero's own centre.
                 // The picture's frame is fixed at its own size, so nothing re-lays itself
                 // out inside the zoom. Reduce Motion drops the run.
                 .animation(reduceMotion ? nil : DeskMotion.zoom, value: zoomOut)

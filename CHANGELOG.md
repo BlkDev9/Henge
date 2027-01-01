@@ -31,6 +31,22 @@ Every change keeps its original author in the git history.
   save reuses that file (the image is still written, with the same `dump_fingerprint`). A cache
   loaded from a file starts with the file as its current save.
 
+### A TLBI wait backs off for a target the host has descheduled, and nudges it sooner
+- **The 2027-01-01 field logs' `waits: tlbi acks 3,704/s 61.6%` (up to 95%, >1 ms waits 45-89%) with the
+  waited-on CPU "off a core" 180-350/s**: four guest CPUs run on 3 performance cores plus one
+  efficiency-core thread, so a vCPU thread the host has descheduled is the common case; the waiter,
+  on a performance core, slept only 100 us at a time and spun 64 times before each sleep, waking
+  ten times a millisecond onto the very core the target was queued for.
+- `hv_cpu_sync` (`core/machine.c`) now probes the target's run state at 100 us and 1 ms whether or
+  not stats are on (it used to probe only with `HV_STATS`), and once it has seen the thread off a
+  core it skips the 64-spin burst (8 spins) and sleeps 1 ms per turn instead of 100 us.
+  `hv_cpu_ack_wake` wakes the ulock the moment the acknowledgement lands, so the longer timeout
+  delays nothing; it only stops the waiter from preempting its target. The `HV_SYNC_BOOST` nudge
+  now goes out at 200 us instead of 1 ms.
+- What this does not change: the stop-the-world eviction's own 7.1 ms longest visit and the
+  3.5M dropped blocks are the 768 MB JIT region's 256 MB ring (512 MB of it pinned): pinning
+  less (the app's default 256 MB leaves a 512 MB ring) halves how often the ring turns over.
+
 ### A turn-over that finds room in the entry table moves nothing: the dropped plans' entries stay, plan-less
 - **What a turn-over cost was fixed, whatever it was dropping for.** The bench at device scale
   (`build/bench_turnover`, 4M entries, 1.5 GB arena) read one at 70 ms -- pick 0, move 14, index

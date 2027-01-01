@@ -1077,14 +1077,17 @@ void hv_cpu_process_requests(HvCpu *cpu) {
 void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
     HvPerCpu *t = target->pc_state, *s = self ? self->pc_state : NULL;
     HvMachine *mm = target->m;
-    uint64_t t0 = mm->stats_interval ? mach_absolute_time() : 0;
+    uint64_t t0 = mach_absolute_time();
     if (s) {
         __atomic_store_n(&s->tlb_live, 0, __ATOMIC_SEQ_CST); /* others need not wait for this one meanwhile */
         ack_wake(s);
     }
-    int sleep = hv_knob[HV_K_SYNCWAIT], probed = !t0, probed_long = !t0;
+    /* The probes and the nudge run whether stats are on or not: off_core is what lets the wait
+       back off for a target the host has descheduled (4 vCPUs on 3 P-cores + 1 E-core: the
+       waited-on thread is off a core 180-350 times a second in the 2026-12-31 log). */
+    int sleep = hv_knob[HV_K_SYNCWAIT], probed = 0, probed_long = 0, off_core = 0;
     int boosting = 0;
-    uint64_t boost_at = mach_absolute_time() + 24000; /* 1 ms: past this, a nudge may go out */
+    uint64_t boost_at = t0 + 4800; /* 200 us: past this, a nudge may go out */
     if (s) __atomic_store_n(&s->phase, HV_PHASE_SYNC, __ATOMIC_RELAXED);
     for (uint32_t spins = 0;; spins++) {
         uint64_t ack = __atomic_load_n(&t->ack_seq, __ATOMIC_ACQUIRE);
@@ -1100,16 +1103,20 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
                 thread_basic_info_data_t ti;
                 mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
                 int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-                mm->stats.sync_probe[on ? 1 : 0]++;
-                if (__atomic_load_n(&t->walk_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[2]++;
-                if (__atomic_load_n(&t->ijc_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[3]++;
+                off_core = !on;
+                if (mm->stats_interval) {
+                    mm->stats.sync_probe[on ? 1 : 0]++;
+                    if (__atomic_load_n(&t->walk_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[2]++;
+                    if (__atomic_load_n(&t->ijc_seq, __ATOMIC_RELAXED) & 1) mm->stats.sync_probe[3]++;
+                }
             }
-            if (probed && !probed_long && now - t0 >= 24000) { /* 1 ms */
+            if (!probed_long && now - t0 >= 24000) { /* 1 ms */
                 probed_long = 1;
                 thread_basic_info_data_t ti;
                 mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
                 int on = !t->thread || (thread_info(t->thread, THREAD_BASIC_INFO, (thread_info_t)&ti, &cnt) == KERN_SUCCESS && ti.run_state == TH_STATE_RUNNING);
-                mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
+                off_core = !on;
+                if (mm->stats_interval) mm->stats.sync_phase[on ? __atomic_load_n(&t->phase, __ATOMIC_RELAXED) % 5 : 5]++;
             }
             if (sync_boost_on && t->thread && now >= boost_at) {
                 boost_at = now + 120000; /* every 5 ms, while it is still off a core */
@@ -1119,11 +1126,16 @@ void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq) {
         }
         if (!__atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST)) break; /* parked: it does the work before it runs again */
         if (self) hv_cpu_process_requests(self);
-        if (sleep && spins >= 64) {
+        /* A target whose thread is off a core is not running: every 100 us wake here is another
+           chance this waiter takes the one core the target is queued for, and 64 spins before it
+           sleeps only burn that core. Once the probe has seen it off a core, sleep a millisecond
+           a turn instead (hv_cpu_ack_wake wakes this ulock the moment the ack lands, so the longer
+           timeout costs nothing), and do not spin before sleeping. */
+        if (sleep && spins >= (off_core ? 8u : 64u)) {
             __atomic_add_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
-            /* Asleep until ack_seq's low word moves or 100 us pass (a missed wake costs no more than that). */
+            /* Asleep until ack_seq's low word moves or the timeout passes (a missed wake costs no more than that). */
             if (__atomic_load_n(&t->ack_seq, __ATOMIC_SEQ_CST) == ack && __atomic_load_n(&t->tlb_live, __ATOMIC_SEQ_CST))
-                __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &t->ack_seq, (uint32_t)ack, 100);
+                __ulock_wait(HV_UL_COMPARE_AND_WAIT | HV_ULF_NO_ERRNO, &t->ack_seq, (uint32_t)ack, off_core ? 1000 : 100);
             __atomic_sub_fetch(&t->ack_waiters, 1, __ATOMIC_SEQ_CST);
         } else if (spins > 200) {
             sched_yield();
