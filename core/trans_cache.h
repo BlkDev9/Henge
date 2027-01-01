@@ -392,6 +392,11 @@ typedef struct HvTransCache {
        same fingerprint whatever a knob change lands between the dump and the image's own
        fingerprint computation (the 2026-12-31 log: cache accepted, image refused, every boot). */
     uint64_t dump_fingerprint;
+    /* What changed since the last dump: a counter bumped whenever a plan, tombstone or replay mark
+       changes, and the value the last successful dump wrote. A save whose cache has not changed
+       since its last dump -- an idle Mac's five-minute timer, a stop right after a timer save --
+       skips the dump (1.5 GB of writes) instead of rewriting the same file (core/machine.c). */
+    uint64_t change_epoch, dumped_epoch;
     /* Bytes of cold plans (a block the recording gate did not keep) the ring has taken this boot.
        Reading it in the gate is racy by a plan or two, which is what it is for: an exact count here
        would be another lock on the translation path. */

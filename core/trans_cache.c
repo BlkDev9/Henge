@@ -503,6 +503,7 @@ static void hot_clear(HvTransCache *c) {
 void hv_trans_cache_reset(HvTransCache *c) {
     if (!c) return;
     c->count = 0;
+    c->change_epoch++;
     if (c->used_bits) memset(c->used_bits, 0, c->used_words * sizeof *c->used_bits);
     c->arena_len = 0;
     c->arena_live = 0;
@@ -578,8 +579,14 @@ static size_t content_slot(const uint32_t *ctable, size_t csize, const HvTransCa
 
 void hv_trans_cache_set_used(HvTransCache *c, size_t i, int used) {
     if (!c || !c->used_bits || (i >> 6) >= c->used_words) return;
-    if (used) c->used_bits[i >> 6] |= UINT64_C(1) << (i & 63);
-    else c->used_bits[i >> 6] &= ~(UINT64_C(1) << (i & 63));
+    uint64_t *w = &c->used_bits[i >> 6];
+    uint64_t bit = UINT64_C(1) << (i & 63);
+    int was = (int)((*w & bit) != 0);
+    if (used) *w |= bit;
+    else *w &= ~bit;
+    /* The mark is written to the file (the top bit of plan_len) and decides what the next boot's
+       first turn-over keeps: a save after it must not be skipped as unchanged. */
+    if (was != (used != 0)) c->change_epoch++;
 }
 
 int hv_trans_cache_used(const HvTransCache *c, size_t i) {
@@ -1164,6 +1171,7 @@ static int make_room_locked(HvTransCache *c, size_t need) {
        for again between the two. */
     c->warm = 1;
     hot_clear(c);
+    c->change_epoch++;
     return 0;
 }
 
@@ -1256,6 +1264,7 @@ static int add_plan_locked(HvTransCache *c, const HvTransCacheEntry *e, const Hv
             c->content[cslot] = (uint32_t)c->count;
         }
     }
+    c->change_epoch++;
     return 0;
 }
 
@@ -2188,6 +2197,7 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
     }
     size_t count = c->count, arena_len = c->arena_len;
     uint64_t fingerprint = c->fingerprint;
+    uint64_t epoch = c->change_epoch; /* what the file will hold: a save that finds it unchanged skips the dump */
     c->dump_fingerprint = fingerprint; /* what this dump writes; the image beside it embeds the same */
     size_t live = 0;
     int whole = 1;
@@ -2244,6 +2254,10 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
     int ok = 1;
     FILE *f = fopen(tmp, "wb");
     if (!f) ok = 0;
+    /* A megabyte of stdio buffer: the records and blobs are written in small pieces, and the
+       default 4 KB buffer turned a 1.5 GB dump into hundreds of thousands of write calls. */
+    char *iobuf = NULL;
+    if (f && (iobuf = malloc(1u << 20))) setvbuf(f, iobuf, _IOFBF, 1u << 20);
     unsigned char head[8], word[8];
     if (ok) {
         put_u32(head, HV_TRANS_CACHE_MAGIC);
@@ -2253,10 +2267,16 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
     if (ok) { put_u64(word, fingerprint); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
     if (ok) { put_u64(word, (uint64_t)count); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
     if (ok) { put_u64(word, (uint64_t)written_len); if (fwrite(word, 1, 8, f) != 8) ok = 0; }
+    /* The 48-byte records go out in batches: one fwrite a few hundred entries instead of one an
+       entry (3.4M stdio calls on a full table). */
+    enum { REC_BATCH = 512 };
+    unsigned char *ebuf = ok && count ? malloc((size_t)REC_BATCH * 48) : NULL;
+    size_t en = 0;
+    if (ok && count && !ebuf) ok = 0;
     for (size_t i = 0; ok && i < count; i++) {
         const HvTransCacheEntry *e = &c->entries[i];
-        unsigned char rec[48];
-        memset(rec, 0, sizeof rec);
+        unsigned char *rec = ebuf + en * 48;
+        memset(rec, 0, 48);
         put_u64(rec + 0, e->va);
         put_u64(rec + 8, e->pa);
         put_u64(rec + 16, e->hash);
@@ -2280,8 +2300,13 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
            anchor (recorded before this boot's was known, or outside the slid image) carries 0 and is
            answered only by a boot whose addresses are the same. */
         put_u64(rec + 40, e->anchor);
-        if (fwrite(rec, 1, sizeof rec, f) != sizeof rec) { ok = 0; break; }
+        if (++en == REC_BATCH) {
+            if (fwrite(ebuf, 1, (size_t)REC_BATCH * 48, f) != (size_t)REC_BATCH * 48) ok = 0;
+            en = 0;
+        }
     }
+    if (ok && en && fwrite(ebuf, 1, en * 48, f) != en * 48) ok = 0;
+    free(ebuf);
     /* The blobs, in the grouped order: the gap before each one is at most 7 bytes of alignment. */
     size_t written = 0;
     for (size_t k = 0; ok && k < count; k++) {
@@ -2303,8 +2328,14 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path) {
         if (fflush(f) != 0) ok = 0;
         if (fclose(f) != 0) ok = 0;
     }
+    free(iobuf);
     if (ok && rename(tmp, path) != 0) ok = 0;
     if (!ok) unlink(tmp);
+    if (ok) {
+        pthread_mutex_lock(&c->lock);
+        c->dumped_epoch = epoch; /* the file on disk now holds this state: a save before the next change can skip */
+        pthread_mutex_unlock(&c->lock);
+    }
     free(tmp);
     free(order);
     free(file_off);
@@ -2574,6 +2605,11 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
        mode. */
     c->warm = n.arena_live > 0 && n.arena_live * 2 >= n.arena_capacity;
     c->loaded_warm = c->warm;
+    /* The file on disk is this cache as it stands (and carries the fingerprint it was written
+       with): a save before the next change has nothing to write. */
+    c->dump_fingerprint = n.fingerprint;
+    c->change_epoch++;
+    c->dumped_epoch = c->change_epoch;
     return 0;
 }
 

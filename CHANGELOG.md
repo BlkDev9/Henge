@@ -6,6 +6,31 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A stop's save no longer holds the next start past its watchdog, and an unchanged cache is not rewritten
+- **The field log's second boot (`henge-native.log`, build `2cdc6d69edec`, `HV_TRANS_CACHE=1.5 GB`,
+  `HV_TRANS_CACHE_SPILL_MB=512`, `HV_PIN_MB=512`, 768 MB JIT, `HV_JIT_IMAGE=1`)** had "forcing the
+  Mac off" and then a new session reporting `only 0 of 3 CPUs on for 15 s with no frame drawn
+  (state 3): the guest isn't starting`. The engine was still releasing the old Mac: `on_exit`
+  holds `api_lock` across `hv_vm_destroy`, whose stop save dumps the whole arena and then walks
+  every live block for the placed-code image, and a new `SessionView` started its stopwatch
+  before `run` had begun the next boot (`run` waits `henge_vm_state() == 3` out first).
+  (`ios/Henge/SessionView.swift`, `bootStarted`; `ios/Henge/Native/henge-vm.c`,
+  `henge_vm_can_start` answers from the atomic state instead of blocking on the write lock.)
+- **The placed-code image's capture has a time limit now** (`core/jit_image.c`): it walks every
+  live block's plan and words, and at the stop that walk ran before the Mac was released. A
+  capture past `HV_JIT_IMAGE_MS` (6000 ms by default, `0` unlimited) stops and still writes a
+  whole file with the records it had, which the next boot restores. The log line says
+  "(stopped at the time limit)".
+- **The cache dump writes its 48-byte records in 512-entry batches into a 1 MB stdio buffer**
+  (`core/trans_cache.c`): a full 3.4M-entry table had been one `fwrite` per entry through a 4 KB
+  buffer, on the stop path the next boot waits behind.
+- **A save whose cache has not changed since the last dump skips the dump** (`core/trans_cache.h`,
+  `core/trans_cache.c`, `core/machine.c`): `HvTransCache.change_epoch` is bumped by a recorded plan,
+  a turn-over, a replay mark or a load, and `dumped_epoch` records what the last successful dump
+  wrote. An idle Mac's five-minute timer no longer rewrites 1.5 GB, and a stop right after a timer
+  save reuses that file (the image is still written, with the same `dump_fingerprint`). A cache
+  loaded from a file starts with the file as its current save.
+
 ### A turn-over that finds room in the entry table moves nothing: the dropped plans' entries stay, plan-less
 - **What a turn-over cost was fixed, whatever it was dropping for.** The bench at device scale
   (`build/bench_turnover`, 4M entries, 1.5 GB arena) read one at 70 ms -- pick 0, move 14, index

@@ -59,6 +59,11 @@ struct SessionView: View {
     @State private var bootFailure: BootFailure?
     @State private var state: Int32 = 0
     @State private var bootAttempt = 0
+    /// The engine's boot (or resume) call has begun. `run` waits out a previous Mac's release
+    /// (state 3, its cache and image being written) before calling it; until then `watchFrames`
+    /// must not judge this session's start -- the old Mac's save can take longer than the 15 s
+    /// grace and used to report "the guest isn't starting" for a boot that had not started.
+    @State private var bootStarted = false
     @State private var cpusOn: Int32 = 0
     @State private var userCode = false
     @State private var blocksPerSecond: Double = 0
@@ -803,6 +808,14 @@ struct SessionView: View {
             withAnimation(DeskMotion.appear) { veilIn = true }
         }
         while !Task.isCancelled && henge_vm_gpu_frames() == baseline {
+            /* `run` is still waiting out the previous Mac's release (state 3 while its cache is
+               saved): this session has not asked for a boot yet, so no CPU can be on and the
+               countdown below would call a healthy wait a failed boot. */
+            if !bootStarted {
+                shortSince = nil
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                continue
+            }
             let expected = bootCPUs > 0 ? bootCPUs : cpus
             let on = henge_vm_cpus_on()
             if expected > 0 && on < expected {
@@ -2235,6 +2248,7 @@ struct SessionView: View {
 
     private func run() async {
         bootFailure = nil
+        bootStarted = false
         state = 0
         userCode = false
         cpusOn = 0
@@ -2335,6 +2349,7 @@ struct SessionView: View {
         var resumed = false
         macResumed = false /* a restart after a shutdown boots from cold, whatever this session resumed before */
         var notResumed: String? /* there was a saved Mac, but it starts from cold: why */
+        bootStarted = true /* from here the engine is asked for a Mac: watchFrames may judge the start */
         if InstantResume.hasSave(for: mac) {
             if let saved = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus, preferredSound: preferredSound) {
                 bootSound = saved.sound

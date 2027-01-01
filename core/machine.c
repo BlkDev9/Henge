@@ -1422,19 +1422,25 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
    that went on is the budget having been spent, and everything past it dropped unrecorded. */
 int hv_machine_trans_cache_save(HvMachine *m, const char *path, int save_image) {
     if (!m || !path || !*path || !m->trans_cache.recording) return -1;
-    if (hv_trans_cache_dump(&m->trans_cache, path) != 0) {
+    HvTransCache *tc = &m->trans_cache;
+    /* A save with nothing changed since the last dump (an idle Mac's timer, a stop just after one)
+       has the same file on disk already: skip the 1.5 GB rewrite and go straight to the image. */
+    int unchanged = tc->dumped_epoch && tc->dumped_epoch == tc->change_epoch;
+    if (!unchanged && hv_trans_cache_dump(tc, path) != 0) {
         fprintf(stderr, "hengevm: trans cache: could not write %s\n", path);
         return -1;
     }
-    HvTransCache *tc = &m->trans_cache;
-    fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu "
-                    "(cold %.1f MB of %.1f MB budget), replayed %llu, promoted %llu, evicted %zu; gate spilled %llu, "
-                    "dropped %llu; turn-overs %llu (%.1f ms)\n",
-            tc->count, (double)tc->arena_live / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
-            (double)tc->spill_cold / (1024.0 * 1024.0), (double)hv_trans_cache_spill_cold_budget(tc) / (1024.0 * 1024.0),
-            (unsigned long long)tc->spill_hits, (unsigned long long)tc->promoted, tc->evicted,
-            (unsigned long long)tc->gate_spilled, (unsigned long long)tc->gate_dropped,
-            (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
+    if (unchanged)
+        fprintf(stderr, "hengevm: trans cache: %zu plans unchanged since the last save; %s not rewritten\n", tc->count, path);
+    else
+        fprintf(stderr, "hengevm: trans cache: wrote %zu plans (%.1f MB) to %s; since this boot: spill wrote %llu "
+                        "(cold %.1f MB of %.1f MB budget), replayed %llu, promoted %llu, evicted %zu; gate spilled %llu, "
+                        "dropped %llu; turn-overs %llu (%.1f ms)\n",
+                tc->count, (double)tc->arena_live / (1024.0 * 1024.0), path, (unsigned long long)tc->spill_written,
+                (double)tc->spill_cold / (1024.0 * 1024.0), (double)hv_trans_cache_spill_cold_budget(tc) / (1024.0 * 1024.0),
+                (unsigned long long)tc->spill_hits, (unsigned long long)tc->promoted, tc->evicted,
+                (unsigned long long)tc->gate_spilled, (unsigned long long)tc->gate_dropped,
+                (unsigned long long)tc->turn_overs, (double)tc->turn_over_ns / 1e6);
     /* The placed-code image beside it (HV_JIT_IMAGE, core/jit_image.c): what this boot placed, at
        the offsets it placed it, for the next boot to put back at the stop the anchor asks for.
        Saved by the save caller after the cache dump, and before any teardown in hv_machine_free.

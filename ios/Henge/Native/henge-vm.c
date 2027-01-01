@@ -455,6 +455,11 @@ int henge_make_aux(const char *path) {
 int henge_vm_state(void) { return state; }
 uint64_t henge_vm_generation(void) { return atomic_load(&generation); }
 int henge_vm_can_start(void) {
+    /* A release in progress (state 3) holds the write lock across the translation cache's save and
+       the placed-code image's walk, which on a big cache takes seconds. Answer from the atomic
+       state instead of waiting for that lock: this is called on the main thread when a start fails,
+       and waiting there froze the UI for the whole save. */
+    if (atomic_load(&state) == 3) return 0;
     pthread_rwlock_rdlock(&api_lock);
     int ready = (state == 0 || state == 2) && !installer_session;
     pthread_rwlock_unlock(&api_lock);

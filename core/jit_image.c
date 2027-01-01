@@ -141,6 +141,15 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
     int ok = fwrite(head, 1, sizeof head, f) == sizeof head;
 
     uint64_t t0 = mach_absolute_time();
+    /* How long the capture may take. The walk reads every live block's plan and words, and at the
+       stop it runs before the Mac is released to the next boot: a full 4M-block table took long
+       enough that the app's start watchdog gave up on the next boot. A capture that runs out of
+       time still writes every record it had copied (the file is whole), so the next boot restores
+       those blocks instead of none. HV_JIT_IMAGE_MS sets it; 0 is no limit. */
+    uint64_t budget_ms = 6000;
+    const char *ms = getenv("HV_JIT_IMAGE_MS");
+    if (ms && *ms) budget_ms = (uint64_t)(atol(ms) > 0 ? atol(ms) : 0);
+    uint64_t budget_ticks = budget_ms * 24000ull; /* mach_absolute_time ticks are 24 MHz here */
     ImgRing ring;
     memset(&ring, 0, sizeof ring);
     /* The ring's own state, taken in the same translation-lock hold as the first walk. */
@@ -170,8 +179,13 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
     size_t brecs_cap = 0;
     size_t nrec = 0, data_len = 0;
     size_t nskip_budget = 0, nskip_order = 0, nskip_plan = 0;
+    int nstop_time = 0;
     uint32_t h = 0;
     while (ok && h < HV_BLOCK_HASH) {
+        if (budget_ticks && mach_absolute_time() - t0 >= budget_ticks) {
+            nstop_time = 1;
+            break;
+        }
         size_t blobs_len = 0, recn = 0;
         hv_tr_lock(m, HV_TR_IMAGE);
         pthread_mutex_lock(&c->lock);
@@ -372,9 +386,9 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
     free(p);
     uint64_t dt = mach_absolute_time() - t0;
     if (ok) fprintf(stderr, "hengevm: jit image: wrote %zu blocks (%.1f MB of code) to %s in %.1f ms; "
-            "left out: %zu past the budget, %zu placed after the snapshot, %zu without a plan\n",
+            "left out: %zu past the budget, %zu placed after the snapshot, %zu without a plan%s\n",
             nrec, (double)data_len / (1024.0 * 1024.0), path, (double)dt / 24.0 / 1000.0,
-            nskip_budget, nskip_order, nskip_plan);
+            nskip_budget, nskip_order, nskip_plan, nstop_time ? " (stopped at the time limit)" : "");
     return ok ? 0 : -1;
 }
 
