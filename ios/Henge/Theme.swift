@@ -1265,6 +1265,21 @@ private struct DeskTitleScaleKey: EnvironmentKey {
     static let defaultValue: CGFloat = 1
 }
 
+private struct DeskPageRestingKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+extension EnvironmentValues {
+    /// Whether the page a view sits on is at its rest scale and visible. The page scales
+    /// for a session's sake — the settle's hold, the flights' 0.96 — and a scroll reading
+    /// taken mid-scale is a phantom: it pins the title and grows the header while the
+    /// page is flying. The header reads only at rest.
+    var deskPageResting: Bool {
+        get { self[DeskPageRestingKey.self] }
+        set { self[DeskPageRestingKey.self] = newValue }
+    }
+}
+
 /// Measures the page's header around its title for the root: the title alone on Install and
 /// Settings, the title with the version and JIT badge on Home. While the page overscrolls, the
 /// page scales that whole header as one piece around its bottom-left, and the root scales the

@@ -411,6 +411,7 @@ struct RootView: View {
         // nothing stands independent of the title.
         .environment(\.deskTitleCollapsed, titleCollapse)
         .environment(\.deskTitleScale, titleScale)
+        .environment(\.deskPageResting, pageResting)
     }
 
     /// Whether the tab's stack sits on a pushed page, as a binding the page keeps current.
@@ -558,6 +559,11 @@ struct RootView: View {
     /// its own fade-in.
     private func startMac(_ mac: VirtualMac) {
         guard running == nil else { return }
+        // A start takes the sky over: whatever a close left behind — its frame tracking,
+        // its settle's curve — is wound back here, so the flight runs on the start's own
+        // terms even when the close's task never reached its end.
+        previewStore.tracking = false
+        closeArriving = false
         // The Start button was held: the hero's picture has already given inward under the
         // finger (`startPressed`), so the copy takes the hero's place at that bottom and
         // the zoom picks up from it the moment it lifts — it scales up at once, with no
@@ -570,21 +576,27 @@ struct RootView: View {
                 BootFlight.shared.pressed = nil
                 BootFlight.shared.bounce = 1
             } else {
-                BootFlight.shared.image = image
-                BootFlight.shared.mac = mac
-                BootFlight.shared.pressed = nil
                 // The action's own start is under way: the press's recovery must not clear
                 // this flight while it runs (`startPending`).
                 startPending = true
-                // The copy takes the hero's place first — `zoomOut` still false, the same
-                // frame the no-press path takes — and the zoom picks up from it two frames
-                // later. Born with `zoomOut` already true, the copy would come in covering
-                // the screen with no zoom left to run: the flight's curve needs a render
-                // at the hero's own place to carry. The sleep is a real one, so the copy's
-                // frame is on screen before the zoom's transaction lands — a queued block
-                // can run before the display link flushes, and then it is one render all
-                // over again.
                 Task { @MainActor in
+                    // The page may still be settling from a close the start interrupted:
+                    // the copy's frame is measured on the hero, and only a hero at rest
+                    // measures true — a mid-settle start is what drifted the zoom off its
+                    // slot. The hero's own picture gives and settles under the finger
+                    // meanwhile, exactly as before; the copy takes its place when the page
+                    // is home. Born with `zoomOut` already true, the copy would come in
+                    // covering the screen with no zoom left to run: the flight's curve
+                    // needs a render at the hero's own place to carry, so the copy's turn
+                    // ends before the zoom's begins.
+                    while !pageResting, !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 33_000_000)
+                    }
+                    guard BootFlight.shared.mac == nil,
+                          BootFlight.shared.pressed?.id == mac.id else { return }
+                    BootFlight.shared.image = MacPreview.image(for: mac)
+                    BootFlight.shared.mac = mac
+                    BootFlight.shared.pressed = nil
                     try? await Task.sleep(nanoseconds: 33_000_000)
                     guard BootFlight.shared.mac?.id == mac.id else { return }
                     flyStart(mac)
@@ -829,6 +841,15 @@ struct RootView: View {
     /// coordinator's busy runs its steps too, so blurring the page with every step made
     /// the content under the sheet breathe: the Start button dancing in and out of focus.
     private var jitScreenUp: Bool { jit.busy && !jit.showSetup }
+
+    /// Whether the pages are at their rest scale and visible: the only state a scroll
+    /// reading is true in. The page scales out of rest for a session's sake — `pageHidden`
+    /// for a session and a flight's fade, `zoomOut` for the flights, `arriveHeld` for the
+    /// settle's hold, `closeArriving` for a close's settle, `pageSettled` for a tab
+    /// switch's — and the header reads nothing while any of them holds.
+    private var pageResting: Bool {
+        !pageHidden && !zoomOut && !arriveHeld && !closeArriving && pageSettled
+    }
 
     /// Whether the scroll edge is covered up: while the visible tab's stack sits on a
     /// pushed page (machine settings, Keyboard, Engine settings), the edge would draw over
@@ -1227,11 +1248,12 @@ private struct BootZoomOverlay: View {
                 // each new target is chased on a short linear run — the zoom's own curve
                 // below carries the travel, this only follows the target, so the copy is on
                 // the settled slot the frame the settle ends and the hero picture takes its
-                // place without a jump. Held while `zoomOut` is true — a start's flight —
-                // so it can never take the zoom's own run over: the copy's insertion reads
-                // as a change of `start` to this modifier, and an inner animation would
-                // carry the flight in 0.05 s instead of the zoom's 0.32.
-                .animation(reduceMotion || zoomOut ? nil : .linear(duration: 0.05), value: start)
+                // place without a jump. Held for every other flight: on a start the copy's
+                // first layout can report its place a frame late, and with this animation
+                // live that correction becomes a glide the zoom then picks up from — the
+                // whole flight shifted. `tracking` is a close's flight alone.
+                .animation(reduceMotion || zoomOut || !frames.tracking
+                           ? nil : .linear(duration: 0.05), value: start)
                 // One motion, from the picture's place to the screen: the position, the
                 // scale and the corner all ride this one curve over 0.32 s.
                 // The picture's frame is fixed at its own size, so nothing re-lays itself
