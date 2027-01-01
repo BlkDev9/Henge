@@ -144,6 +144,11 @@ $(B)/test_code_hash: tests/test_code_hash.c $(ENGINE)
 $(B)/bench_code_hash: tests/bench_code_hash.c | $(B)
 	$(CC) $(CFLAGS) tests/bench_code_hash.c -o $@
 
+# The translation cache's turn-over at device scale: fill it and force turn-overs, and the phases
+# the engine prints say where the time is (bench_turnover [arena MB] [entries] [turn-overs]).
+$(B)/bench_turnover: tests/bench_turnover.c core/trans_cache.c core/trans_cache.h | $(B)
+	$(CC) $(CFLAGS) tests/bench_turnover.c core/trans_cache.c -o $@
+
 $(B)/test_shutdown: tests/test_shutdown.c $(ENGINE)
 	$(CC) $(CFLAGS) $^ -o $@
 

@@ -530,6 +530,17 @@ void hv_trans_cache_reset(HvTransCache *c) {
 
 static uint64_t key_of(uint64_t va, uint64_t pa, uint32_t flags);
 static uint64_t entry_iv(const HvTransCacheEntry *e);
+static int index_reset(HvTransCache *c);
+static void index_insert_at(HvTransCache *c, size_t i);
+
+/* A plan a turn-over dropped while the entry table had room: the entry stays, plan-less, and
+   keeps its key. plan_off names no arena offset then -- every real offset is below the arena's
+   length, which a 32-bit plan_off bounds under 4 GB -- so this value marks one. */
+#define HV_TC_DEAD_OFF 0xffffffffu
+
+static inline int entry_dead(const HvTransCacheEntry *e) {
+    return e->plan_len == 0 && e->plan_off == HV_TC_DEAD_OFF;
+}
 
 /* The content table's key for a block: the invariant VA, which space it is in (anchored or not),
    flags, and the 24-bit fingerprint of the block's first instructions. A user mapping anchored to
@@ -629,14 +640,16 @@ static int pack_on(void) {
    the next one keeps it a second time. A mark set once and never cleared would leave nothing but
    plans that had never come back for the first pass to drop.
 
-   What a drop costs is a byte in `drop[]` and, afterwards, the bits of the bytes it held (see
-   arena_give_locked): the surviving plans keep the offsets they were written at, so the arena is not
-   read or written here at all -- only the entry table, which is what stays in one piece, and the
-   index, which names entry numbers and is built again because those moved. It used to compact the
-   arena in place: every surviving plan above the hole moved down, three quarters of 256 MB, on a
-   single thread holding this lock, over pages the memory compressor had taken -- `making room took
-   8746 ms (... move 8743 ms)` in the log of 2026-12-23, with blocks/s 0 through the window and nine
-   guest CPUs waiting for the lock. A plan's bytes are only ever read now by a replay and by a dump. */
+   What a drop costs is a bit in the turn-over's scratch and, afterwards, the bits of the bytes it
+   held (see arena_give_locked): the surviving plans keep the offsets they were written at, so the
+   arena is not read or written here at all -- only the entry table, which is what stays in one
+   piece, and the index, which names entry numbers and is built in step with the table's move (the
+   survivors are hot in the cache lines the memmove just wrote, so the rebuild's second read of the
+   whole table is not paid). It used to compact the arena in place: every surviving plan above the
+   hole moved down, three quarters of 256 MB, on a single thread holding this lock, over pages the
+   memory compressor had taken -- `making room took 8746 ms (... move 8743 ms)` in the log of
+   2026-12-23, with blocks/s 0 through the window and nine guest CPUs waiting for the lock. A
+   plan's bytes are only ever read now by a replay and by a dump. */
 /* Where a plan that is no longer wanted used to be, one bit per unit of arena: 1 when no plan holds
    those bytes. A dropped plan sets its bits, and the holes beside it are then one run by themselves,
    so nothing is sorted, merged or moved (HV_TC_UNIT, at the top of this file). */
@@ -972,6 +985,32 @@ static int arena_take_locked(HvTransCache *c, size_t need, size_t *at, size_t sc
     return 0;
 }
 
+/* The turn-over's scratch, per thread (two caches can be turning over at once, on different
+   placing CPUs): the drop marks as bits -- a byte an entry had the pick, the spill walk and the
+   compaction each reading eight times more memory than they needed, and a calloc of a few MB
+   faulted in at every turn-over -- and the runs of bytes the dropped plans hold, collected while
+   the pick reads each victim anyway. */
+static __thread uint64_t *drop_bits;
+static __thread size_t drop_cap;      /* entries the bitmap holds */
+static __thread struct tc_range *give_runs;
+static __thread size_t give_cap;      /* runs it holds */
+
+static int drop_grow(size_t count) {
+    size_t words = (count + 63) / 64;
+    size_t have = (drop_cap + 63) / 64;
+    if (words > have) {
+        uint64_t *grown = realloc(drop_bits, words * sizeof *grown);
+        if (!grown) return -1;
+        drop_bits = grown;
+        drop_cap = count;
+    }
+    memset(drop_bits, 0, words * sizeof *drop_bits);
+    return 0;
+}
+
+static inline int drop_marked(size_t i) { return (int)((drop_bits[i >> 6] >> (i & 63)) & 1u); }
+static inline void drop_mark(size_t i) { drop_bits[i >> 6] |= (uint64_t)1 << (i & 63); }
+
 static int make_room_locked(HvTransCache *c, size_t need) {
     if (!c->entries || !c->count) return -1;
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -993,6 +1032,12 @@ static int make_room_locked(HvTransCache *c, size_t need) {
        (the 2026-12-26 log dropped 2.2-3.7M plans with the arena at 72-79% of 1.5 GB). A quarter
        leaves 25% of the table (and room for the arena's bytes) before the gate engages. */
     size_t need_entries = c->count < c->capacity ? 0 : c->count / 4 + 1;
+    /* The entry table full is what makes this a moving turn-over: its entries must leave for the
+       new ones, the survivors move down and the index is built again. With room in the table the
+       victims' entries stay, plan-less (a tombstone that keeps its key), and neither the table nor
+       the index is touched at all -- the drop costs the bytes and the entry line the pick already
+       read, and the turn-over that follows while the table still has room costs the same. */
+    int heavy = need_entries > 0;
     /* Here with room to spare means the free lists found no run of the size and the tail is spent:
        the run may simply not exist, so the retry after this finds the newly freed blocks before
        anything is asked to move. Dropping a batch rather than one plan keeps that turn-over's
@@ -1000,21 +1045,37 @@ static int make_room_locked(HvTransCache *c, size_t need) {
        waiting plan anyway, and dropping one plan per allocation rebuilt a multi-million-entry index
        every time. */
     if (!target && !need_entries) target = align8(need), need_entries = c->count / 32 + 1;
-    unsigned char *drop = calloc(c->count, 1);
-    if (!drop) return -1;
-    size_t freed = 0, ndropped = 0;
-    /* Two passes: what nothing replayed, then (if that was not enough) the oldest replayed plans. */
+    if (drop_grow(c->count) != 0) return -1;
+    size_t freed = 0, ndropped = 0, nruns = 0;
+    /* Two passes: what nothing replayed, then (if that was not enough) the oldest replayed plans.
+       The marks are bits in scratch the passes below share, and each victim's run of bytes is
+       collected here, where the entry is read anyway -- the pass that moves the survivors does not
+       read the dropped entries again. Nothing has been changed when the scratch for the runs
+       cannot grow: the next turn-over tries again. */
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0; i < c->count; i++) {
-            if (drop[i] || (pass == 0 && hv_trans_cache_used(c, i))) continue;
+            if (drop_marked(i) || entry_dead(&c->entries[i]) ||
+                (pass == 0 && hv_trans_cache_used(c, i))) continue;
             if (freed >= target && ndropped >= need_entries) break;
-            drop[i] = 1;
-            freed += align8(c->entries[i].plan_len);
+            uint32_t plen = c->entries[i].plan_len;
+            drop_mark(i);
+            freed += align8(plen);
             ndropped++;
+            if (plen) {
+                if (nruns == give_cap) {
+                    size_t want = give_cap ? give_cap * 2 : 4096;
+                    struct tc_range *grown = realloc(give_runs, want * sizeof *grown);
+                    if (!grown) return -1;
+                    give_runs = grown;
+                    give_cap = want;
+                }
+                give_runs[nruns++] = (struct tc_range){ (uint32_t)c->entries[i].plan_off, (uint32_t)align8(plen) };
+            }
         }
         if (freed >= target && ndropped >= need_entries) break;
     }
-    if (!ndropped) { free(drop); return -1; }
+    if (!ndropped && !c->tombstones) return -1;
+    c->arena_live = c->arena_live > freed ? c->arena_live - freed : 0;
     uint64_t t_pick = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     /* What is going can be appended to the spill file before the arena hands its bytes to the free
        list: a block the ring takes back must still be placeable from its plan, and this is the only
@@ -1029,69 +1090,74 @@ static int make_room_locked(HvTransCache *c, size_t need) {
     size_t nspilled = 0;
     if (c->spill && spill_drops()) {
         for (size_t i = 0; i < c->count; i++)
-            if (drop[i] && c->entries[i].plan_len &&
+            if (drop_marked(i) && c->entries[i].plan_len &&
                 spill_add(c, &c->entries[i], c->arena + c->entries[i].plan_off, c->entries[i].plan_len) == 0)
                 nspilled++;
         spill_sync(c);
     }
     uint64_t t_ring = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    size_t k = 0;
-    struct tc_range *ranges = ndropped ? malloc(ndropped * sizeof *ranges) : NULL;
-    size_t nranges = 0;
-    /* The entries move down; the plans do not. A dropped plan's bytes become a run of set bits
-       (arena_give_locked) that the next plan of that size finds, and every survivor keeps the offset
-       it was written at -- so this loop moves the surviving runs of the entry table with memmove and
-       touches no plan at all. The used marks live in their own bitmap, cleared with one memset below,
-       so no surviving entry is read or written just to clear a byte in it. The dropped ranges are
-       collected and freed in coalesced runs afterwards: clearing one run's bits word at a time is
-       faster than a per-plan miss into the free map in entry order. */
-    for (size_t i = 0; i < c->count; ) {
-        if (drop[i]) {
-            const HvTransCacheEntry *x = &c->entries[i];
+    if (!heavy) {
+        /* The light turn-over: the entry table has room, so the victims' entries stay where they
+            are, plan-less. They keep their key (the lookup answers them; a replay that draws one
+            translates the block, and a plan recorded again for the same bytes appends after them,
+            which is the entry the newest-match rule takes). Nothing moves and the index stands:
+            the cost is the bytes, the tombstone line the pick already read, and the free runs. */
+        for (size_t i = 0; i < c->count; i++) {
+            if (!drop_marked(i)) continue;
             c->evicted++;
-            if (x->plan_len) {
-                size_t bytes = align8(x->plan_len);
-                if (ranges && nranges < ndropped) ranges[nranges++] = (struct tc_range){ (uint32_t)x->plan_off, (uint32_t)bytes };
-                else arena_give_locked(c, x->plan_off, bytes);
-                c->arena_live = c->arena_live > bytes ? c->arena_live - bytes : 0;
-            }
-            i++;
-            continue;
+            c->tombstones++;
+            c->entries[i].plan_len = 0;
+            c->entries[i].plan_off = HV_TC_DEAD_OFF;
         }
-        size_t run = i + 1;
-        while (run < c->count && !drop[run]) run++;
-        if (k != i) memmove(&c->entries[k], &c->entries[i], (run - i) * sizeof *c->entries);
-        k += run - i;
-        i = run;
-    }
-    c->count = k;
-    if (ranges) {
-        arena_give_ranges(c, ranges, nranges);
-        free(ranges);
+        arena_give_ranges(c, give_runs, nruns);
+    } else {
+        /* The moving turn-over: the table is full, so its entries leave for the new ones. The
+            entries move down; the plans do not -- a dropped plan's bytes become a run of set bits
+            (arena_give_ranges below, the runs the pick collected) that the next plan of that size
+            finds, and every survivor keeps the offset it was written at. The tombstones the light
+            turn-overs left are purged as the table moves, which is what keeps them from piling up.
+            The used marks live in their own bitmap, cleared with one memset below. */
+        size_t k = 0;
+        for (size_t i = 0; i < c->count; ) {
+            if (drop_marked(i) || entry_dead(&c->entries[i])) {
+                if (drop_marked(i)) c->evicted++;
+                i++;
+                continue;
+            }
+            size_t run = i + 1;
+            while (run < c->count && !drop_marked(run) && !entry_dead(&c->entries[run])) run++;
+            if (k != i) memmove(&c->entries[k], &c->entries[i], (run - i) * sizeof *c->entries);
+            k += run - i;
+            i = run;
+        }
+        c->count = k;
+        c->tombstones = 0;
+        arena_give_ranges(c, give_runs, nruns);
+        if (hv_trans_cache_index(c) != 0) return -1;
     }
     if (c->used_bits) memset(c->used_bits, 0, c->used_words * sizeof *c->used_bits);
     uint64_t t_free = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    free(drop);
-    hv_trans_cache_index(c);
-    uint64_t t_index = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    /* A turn-over is a quarter of the arena written back to the ring (unless HV_SPILL_DROPS asked for
-       it), the drop choice over the whole entry table, and the index built again -- all with the
-       cache's lock held, which every CPU placing a block waits on: a turn-over that takes a
-       guest-visible time says so, with what it cost, rather than being read off a stopped clock. It
-       used to move the surviving plans down the arena as well (`moved 192.0 MB ... move 8743 ms` in
-       the log of 2026-12-23); the fields now say what a turn-over actually does, so a run of them that
-       reads in the hundreds of milliseconds is the drop choice or the index, not the arena. */
+    uint64_t t_index = t_free;
+    /* A turn-over is a quarter of the arena handed to the free lists (unless HV_SPILL_DROPS asked
+       for the ring), the drop choice over the whole entry table, the survivors moved down and the
+       index built in step -- all with the cache's lock held, which every CPU placing a block waits
+       on: a turn-over that takes a guest-visible time says so, with what it cost, rather than being
+       read off a stopped clock. It used to move the surviving plans down the arena as well
+       (`moved 192.0 MB ... move 8743 ms` in the log of 2026-12-23), and it used to read the whole
+       entry table a second time to build the index after the move; both are the move+index phase
+       now, so a run of turn-overs that reads in the hundreds of milliseconds is the pick or the
+       move, not the arena. */
     uint64_t took = t_index - t0;
     c->turn_overs++;
     c->turn_over_ns += took;
     if (took > 100ull * 1000ull * 1000ull)
         fprintf(stderr, "hengevm: trans cache: making room took %llu ms (dropped %zu plans, %zu to the ring, "
                         "freed %.1f MB, holding %.1f MB of %zu free units, %zu/%zu entries; pick %llu ms, ring %llu ms, "
-                        "free %llu ms, index %llu ms)\n",
+                        "move+index %llu ms)\n",
                 (unsigned long long)(took / 1000000ull), ndropped, nspilled, (double)freed / (1024.0 * 1024.0),
                 (double)c->arena_live / (1024.0 * 1024.0), c->free_units, c->count, c->capacity,
                 (unsigned long long)((t_pick - t0) / 1000000ull), (unsigned long long)((t_ring - t_pick) / 1000000ull),
-                (unsigned long long)((t_free - t_ring) / 1000000ull), (unsigned long long)((t_index - t_free) / 1000000ull));
+                (unsigned long long)((t_free - t_ring) / 1000000ull));
     /* The arena turned over: what came back starts again from here (hv_trans_cache_hot), and it is
        no longer cold -- recording is gated on the arena's warm threshold from now on (record_plan).
        The `used` marks were spent above: the next turn-over's first pass drops what is not asked
@@ -1312,24 +1378,30 @@ int hv_trans_cache_find_key(const HvTransCache *c, uint64_t va, uint64_t pa, uin
         for (int space = 0; space < 2; space++) {
             if (space && !anchor) return -1;
             uint64_t qva = space ? va - anchor : va;
-            int best = -1;
+            int best = -1, best_live = -1;
             for (size_t probe = 0; probe <= mask; probe++) {
                 uint32_t slot = c->index[(key_of(qva, pa, flags) + probe) & mask];
                 if (!slot) break;
                 const HvTransCacheEntry *e = &c->entries[slot - 1];
-                if ((space ? e->anchor != 0 : e->anchor == 0) && e->pa == pa && e->flags == flags &&
-                    entry_iv(e) == qva && (int)(slot - 1) > best) best = (int)(slot - 1);
+                if ((space ? e->anchor != 0 : e->anchor == 0) && !entry_dead(e) && e->pa == pa && e->flags == flags &&
+                    entry_iv(e) == qva && (int)(slot - 1) > best) {
+                    best = (int)(slot - 1);
+                    /* A plan-less entry (a turn-over's tombstone, or a metadata-only one) is not a
+                       plan: the newest one with bytes to place is what a replay wants, and an older
+                       live entry under the same key is the one that can still answer. */
+                    if (e->plan_len) best_live = best;
+                }
             }
             if (best >= 0) {
                 if (matched) *matched = space ? anchor : 0;
-                return best;
+                return best_live >= 0 ? best_live : best;
             }
         }
         return -1;
     }
     for (size_t i = c->count; i-- > 0;) {
         const HvTransCacheEntry *e = &c->entries[i];
-        if (e->pa != pa || e->flags != flags) continue;
+        if (e->pa != pa || e->flags != flags || !e->plan_len) continue;
         if (e->anchor ? (anchor && entry_iv(e) == va - anchor) : e->va == va) {
             if (matched) *matched = e->anchor ? anchor : 0;
             return (int)i;
@@ -1545,7 +1617,10 @@ int hv_trans_cache_admit(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t fla
     if (!c || !c->warm || !c->arena_capacity) return 0;
     int hot = hv_trans_cache_hot(c, va, pa, flags);
     int bytes_below = c->arena_live * 100u < c->arena_capacity * (uint64_t)c->warm_pct;
-    int entries_below = !c->capacity || c->count * 100u < c->capacity * (uint64_t)c->warm_pct;
+    /* The entries the gate measures are the ones that hold plans: a light turn-over's tombstones
+       sit in the table until the turn-over that moves it purges them, and they are not plans. */
+    size_t live_entries = c->count > c->tombstones ? c->count - c->tombstones : 0;
+    int entries_below = !c->capacity || live_entries * 100u < c->capacity * (uint64_t)c->warm_pct;
     if (bytes_below && entries_below) return 0;
     if (hot) return 0;
     if (hv_trans_cache_spill_full(c)) {
@@ -1837,6 +1912,9 @@ int hv_trans_cache_hot(HvTransCache *c, uint64_t va, uint64_t pa, uint32_t flags
     return (int)((old >> (bit & 63)) & 1);
 }
 
+static int index_reset(HvTransCache *c);
+static void index_insert_at(HvTransCache *c, size_t i);
+
 int hv_trans_cache_index(HvTransCache *c) {
     if (!c) return -1;
     if (c->count == 0) {
@@ -1852,6 +1930,15 @@ int hv_trans_cache_index(HvTransCache *c) {
         c->content_legacy = 0;
         return 0;
     }
+    if (index_reset(c) != 0) return -1;
+    for (size_t i = 0; i < c->count; i++) index_insert_at(c, i);
+    return 0;
+}
+
+/* The tables the lookups read, sized for the whole entry table and cleared: shared by the full
+   rebuild above and the turn-over's pass, which inserts the survivors as it moves them (they are
+   hot in the cache lines the memmove just wrote). */
+static int index_reset(HvTransCache *c) {
     /* Sized for the whole entry table, not for the entries in it now: growing it again at every power
        of two was another full rebuild under the cache's lock in the middle of a boot. A turn-over
        rebuilds at the same capacity, so its arrays are reused (cleared) rather than freed and faulted
@@ -1878,8 +1965,11 @@ int hv_trans_cache_index(HvTransCache *c) {
     else if ((c->index = calloc(size, sizeof *c->index)) != NULL) c->index_size = size;
     if (c->content) memset(c->content, 0, size * sizeof *c->content);
     else if ((c->content = calloc(size, sizeof *c->content)) != NULL) c->content_size = size;
+    /* content_next is written for every entry the pass that follows inserts, so its clear is the
+       callers' to skip: the full rebuild needs it, the turn-over's pass covers the table it moved. */
     if (c->content_next) memset(c->content_next, 0, want * sizeof *c->content_next);
     else if ((c->content_next = calloc(want, sizeof *c->content_next)) != NULL) c->index_next_size = want;
+    c->content_legacy = 0;
     if (!c->index || !c->content || !c->content_next) {
         free(c->index);
         free(c->content);
@@ -1890,21 +1980,22 @@ int hv_trans_cache_index(HvTransCache *c) {
         c->index_size = c->content_size = c->index_next_size = 0;
         return -1;
     }
-    size_t mask = size - 1;
-    c->content_legacy = 0;
-    for (size_t i = 0; i < c->count; i++) {
-        const HvTransCacheEntry *e = &c->entries[i];
-        size_t at = key_of(entry_iv(e), e->pa, e->flags) & mask;
-        while (c->index[at]) at = (at + 1) & mask;   /* metadata-only entries are added once per (va, pa, flags) */
-        c->index[at] = (uint32_t)i + 1u;
-        uint32_t fp = hv_trans_cache_entry_fp(e);
-        if (!fp) c->content_legacy = 1;
-        size_t cat = content_slot(c->content, size, c->entries, entry_iv(e), e->anchor != 0, e->flags, fp);
-        if (cat == (size_t)-1) return -1;
-        c->content_next[i] = c->content[cat];
-        c->content[cat] = (uint32_t)i + 1u;
-    }
     return 0;
+}
+
+/* One entry into the tables (the rebuild's loop body, and the turn-over's per moved entry). */
+static void index_insert_at(HvTransCache *c, size_t i) {
+    const HvTransCacheEntry *e = &c->entries[i];
+    size_t mask = c->index_size - 1;
+    size_t at = key_of(entry_iv(e), e->pa, e->flags) & mask;
+    while (c->index[at]) at = (at + 1) & mask;   /* metadata-only entries are added once per (va, pa, flags) */
+    c->index[at] = (uint32_t)i + 1u;
+    uint32_t fp = hv_trans_cache_entry_fp(e);
+    if (!fp) c->content_legacy = 1;
+    size_t cat = content_slot(c->content, c->index_size, c->entries, entry_iv(e), e->anchor != 0, e->flags, fp);
+    if (cat == (size_t)-1) return;   /* the table could not take the key: the key index still answers */
+    c->content_next[i] = c->content[cat];
+    c->content[cat] = (uint32_t)i + 1u;
 }
 
 /* Walk one fingerprint's key space (space 0 raw, space 1 invariant): the slot names that key's
@@ -2334,7 +2425,10 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
         e->ninsns = rec[36];
         hv_trans_cache_entry_set_fp(e, (uint32_t)rec[37] | (uint32_t)rec[38] << 8 | (uint32_t)rec[39] << 16);
         e->anchor = get_u64(rec + 40);
-        if (e->plan_len == 0) continue;
+        if (e->plan_len == 0) {
+            if (e->plan_off == HV_TC_DEAD_OFF) n.tombstones++;   /* a light turn-over's plan-less entry */
+            continue;
+        }
         if (e->plan_len > HV_TRANS_CACHE_MAX_PLAN || (size_t)e->plan_off + e->plan_len > arena_len) {
             ok = 0;
             if (refused) *refused = HV_TRANS_CACHE_LOAD_ENTRY;
@@ -2407,16 +2501,18 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
         ok = 0;
         if (refused) *refused = HV_TRANS_CACHE_LOAD_MEMORY;
     }
-    /* Every plan must parse: one that does not means the file is not one of ours. What the plans
-       occupy -- which the file packs, so it is the arena minus the gaps alignment leaves -- is what
-       the warm-coverage check measures against the configured capacity from here on. */
-    for (size_t i = 0; ok && i < n.count; i++) {
+    /* What the plans occupy -- which the file packs, so it is the arena minus the gaps alignment
+       leaves -- is what the warm-coverage check measures against the configured capacity from
+       here on. The plans themselves are not read here: this validation used to touch every
+       plan's page, and a warm boot faulted the whole file in before the first block ran -- a
+       90% full arena of a few million plans is its 1.75 GB read at the moment the guest's first
+       picture is wanted. A plan that does not parse is skipped where it is asked for instead
+       (hv_trans_cache_plan answers -1, and the replay translates that block as if it were never
+       recorded), which is the same answer the replay gives a plan a turn-over dropped while it
+       was being read. */
+    for (size_t i = 0; i < n.count; i++) {
         if (!n.entries[i].plan_len) continue;
-        HvTransCachePlan p;
-        if (parse_plan(n.arena + n.entries[i].plan_off, n.entries[i].plan_len, &p) != 0) {
-            ok = 0;
-            if (refused) *refused = HV_TRANS_CACHE_LOAD_PLAN;
-        } else n.arena_live += align8(n.entries[i].plan_len);
+        n.arena_live += align8(n.entries[i].plan_len);
     }
     fclose(f);
     if (ok && hv_trans_cache_index(&n) != 0) {
@@ -2454,6 +2550,7 @@ int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused) {
     c->used_bits = n.used_bits;
     c->used_words = n.used_words;
     c->count = n.count;
+    c->tombstones = n.tombstones;
     c->arena = n.arena;
     c->arena_capacity = n.arena_capacity;
     c->arena_len = n.arena_len;

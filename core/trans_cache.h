@@ -372,6 +372,11 @@ typedef struct HvTransCache {
        took the process. Cleared when the blobs have been read out. */
     int saving;
     size_t evicted;            /* plans dropped to make room for newer ones (diagnostics) */
+    /* Entries a turn-over left plan-less because the entry table had room (the arena was what
+       filled): they keep their key -- the lookup answers them and the replay translates instead --
+       and they are purged by the turn-over that moves the table. The file carries them (the dump
+       writes every entry), and a load counts them back. */
+    size_t tombstones;
     /* Which blocks came back: a bitmap over the keys record_plan offers, cleared whenever the arena turns
        over (make_room_locked). hv_trans_cache_hot tells the first sighting of a block from the second. */
     uint64_t *hot_seen;
@@ -506,9 +511,11 @@ int hv_trans_cache_dump(HvTransCache *c, const char *path);
 
 /* Read `path` into `c`, replacing its contents, and build the lookup index. The plans themselves
    are mapped, not copied, when the file is at least as large as this cache's arena; a smaller file
-   is read into the arena so that recording keeps the room this boot asked for. Validates magic,
-   version, fingerprint, counts, plans and the file's exact length; returns 0 on success, -1 on any
-   failure (the cache is left empty). */
+   has its plans mapped over the front of the room this boot asked for. Either way nothing is
+   read at the start: a page of the file faults in when one of its plans is asked for. Validates
+   magic, version, fingerprint, counts and the file's exact length -- a plan that does not parse
+   is not refused here (that used to fault the whole file in to find out); the replay skips it
+   and translates the block. Returns 0 on success, -1 on any failure (the cache is left empty). */
 int hv_trans_cache_load(HvTransCache *c, const char *path);
 
 /* The same, and which check refused the file: `*refused` is one of the values below (LOADED when
@@ -526,7 +533,7 @@ enum {
     HV_TRANS_CACHE_LOAD_LENGTH,      /* it is short or torn (its header, entries and plans do not add up) */
     HV_TRANS_CACHE_LOAD_ENTRY,       /* it has an entry that names a plan outside its arena */
     HV_TRANS_CACHE_LOAD_MEMORY,      /* it could not be given the memory it needs */
-    HV_TRANS_CACHE_LOAD_PLAN,        /* it has a plan that does not read as this build's */
+    HV_TRANS_CACHE_LOAD_PLAN,        /* kept for the numbering: a plan that does not parse is skipped at replay, not refused at load */
     HV_TRANS_CACHE_LOAD_INDEX,       /* it could not be indexed */
 };
 int hv_trans_cache_load_why(HvTransCache *c, const char *path, int *refused);

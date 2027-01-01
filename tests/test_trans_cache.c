@@ -284,7 +284,9 @@ int main(void) {
     CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
     hv_trans_cache_free(&c3);
 
-    /* corrupt: a plan that does not parse (its length made too short) is refused whole */
+    /* corrupt: a plan that does not parse (its length made too short) is skipped, not refused:
+        the load no longer reads every plan (that faulted the whole file in), so the bad plan is
+        answered -1 when the replay asks for it, and the block translates. */
     CHECK(hv_trans_cache_init(&c, 2, 1 << 12) == 0);
     c.fingerprint = 7;
     CHECK(hv_trans_cache_add_plan(&c, &z, &p) == 0);
@@ -303,7 +305,10 @@ int main(void) {
     }
     CHECK(hv_trans_cache_init(&c3, 0, 0) == 0);
     c3.fingerprint = 7;
-    CHECK(hv_trans_cache_load(&c3, tmp_path()) == -1);
+    CHECK(hv_trans_cache_load(&c3, tmp_path()) == 0);
+    CHECK(c3.count == 1);
+    HvTransCachePlan bad_plan;
+    CHECK(hv_trans_cache_plan(&c3, 0, &bad_plan) == -1);   /* the replay skips it and translates */
     hv_trans_cache_free(&c3);
 
     /* arena full: the plan is not added and the count does not move */
@@ -334,7 +339,9 @@ int main(void) {
     hv_trans_cache_set_used(&c, 0, 1); /* what replay_fill marks */
     HvTransCacheEntry extra = { .va = 0xabcdef0, .pa = 0x1234560, .flags = 2, .ninsns = 5, .hash = 99 };
     CHECK(hv_trans_cache_add_plan(&c, &extra, &p) == 0);
-    CHECK(c.count < filled && c.evicted > 0 && c.arena_len <= c.arena_capacity);
+    /* The table had room, so the dropped plans' entries stay, plan-less: the count holds (plus the
+       one plan that asked), what dropped is the tombstones, and the arena has its bytes back. */
+    CHECK(c.count == filled + 1 && c.evicted > 0 && c.tombstones > 0 && c.arena_len <= c.arena_capacity);
     int kept = 0, newest = 0;
     for (size_t i = 0; i < c.count; i++) {
         if (c.entries[i].va == replayed_va) kept = 1;
@@ -1161,6 +1168,7 @@ int main(void) {
             int bad = 0;
             for (size_t i = 0; i < back.count; i++) {
                 HvTransCachePlan got;
+                if (!back.entries[i].plan_len) continue;   /* a light turn-over's tombstone: no plan to read */
                 if (hv_trans_cache_plan(&back, i, &got) != 0) { bad++; continue; }
                 uint32_t want = 0;
                 int known = 0;
