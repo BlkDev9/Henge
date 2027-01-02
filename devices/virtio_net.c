@@ -203,8 +203,8 @@ static void notify(HvVirtio *v, int q) {
     if (q != TXQ) return; /* new receive buffers: nothing waiting to deliver */
     static HvVirtqElem e;
     static uint8_t frame[MAX_FRAME];
-    int any = 0;
-    while (hv_virtq_pop(v, q, &e) > 0) {
+    int any = 0, r;
+    while ((r = hv_virtq_pop(v, q, &e)) > 0) {
         NetHeader h = {0};
         uint32_t got = hv_virtq_read(v, &e, 0, &h, HDR_LEN);
         uint32_t len = hv_virtq_read(v, &e, HDR_LEN, frame, sizeof frame);
@@ -216,6 +216,7 @@ static void notify(HvVirtio *v, int q) {
         hv_virtq_push(v, q, &e, 0);
         any = 1;
     }
+    if (r < 0) { hv_virtq_push(v, q, &e, 0); any = 1; } /* a broken chain was taken: give the head back */
     if (any) {
         /* Publish the used index before checking whether the driver wants a TX interrupt. */
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -228,7 +229,10 @@ static void notify(HvVirtio *v, int q) {
 static int push_rx(HvVirtioNet *n, const uint8_t *const *frames, const uint32_t *lens, int count, int *notify) {
     HvVirtio *v = &n->vio;
     static HvVirtqElem e;
-    if (!(v->status & 4) || !v->q[RXQ].enabled || hv_virtq_pop(v, RXQ, &e) <= 0) return 0;
+    if (!(v->status & 4) || !v->q[RXQ].enabled) return 0;
+    int got = hv_virtq_pop(v, RXQ, &e);
+    if (got < 0) { hv_virtq_push(v, RXQ, &e, 0); *notify = 1; return 0; }
+    if (got == 0) return 0;
     uint32_t capacity = hv_virtq_writable(&e), len = lens[0];
     const uint8_t *frame = frames[0];
     if (capacity < HDR_LEN || len > capacity - HDR_LEN) goto drop;

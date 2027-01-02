@@ -338,11 +338,13 @@ static int read_str(const uint8_t *p, uint32_t avail, char *out, uint32_t cap, u
     if (n == 0xf) { /* an integer object after the marker holds the length */
         uint64_t big;
         uint32_t used;
-        if (!read_int(p + at, avail - at, &big, &used)) return 0;
+        if (at > avail || !read_int(p + at, avail - at, &big, &used)) return 0;
         n = big, at += used;
+        if (at > avail) return 0;
     }
+    if (n > UINT64_MAX / (utf16 ? 2u : 1u)) return 0;
     uint64_t bytes = utf16 ? n * 2 : n;
-    if (at + bytes > avail) return 0;
+    if (bytes > (uint64_t)avail - at) return 0;
     uint32_t o = 0;
     for (uint64_t i = 0; i < n && o + 1 < cap; i++) {
         unsigned c;
@@ -366,10 +368,12 @@ int hv_p_top_string(const uint8_t *bytes, uint32_t len, char *out, uint32_t cap)
     if (!bytes || len < 8 + 32 || memcmp(bytes, "bplist00", 8)) return 0;
     const uint8_t *t = bytes + len - 32; /* the trailer: 6 unused, 2 widths, 3 u64s */
     unsigned off_w = t[6], ref_w = t[7];
-    (void)ref_w;
+    if (off_w < 1 || off_w > 8 || ref_w < 1 || ref_w > 8) return 0;
     uint64_t objs = read_be(t + 8, 8), top = read_be(t + 16, 8), table = read_be(t + 24, 8);
-    if (!off_w || top >= objs || table >= len) return 0;
-    if (table + (top + 1) * off_w > len) return 0;
+    if (top >= objs || table >= len) return 0;
+    if (top == UINT64_MAX || top + 1 > UINT64_MAX / off_w) return 0;
+    uint64_t table_bytes = (top + 1) * off_w;
+    if (table_bytes > (uint64_t)len - table) return 0;
     uint64_t at = read_be(bytes + table + top * off_w, off_w);
     if (at >= len) return 0;
     uint32_t used;

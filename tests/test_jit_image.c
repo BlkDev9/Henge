@@ -530,6 +530,91 @@ static int test_user_second_pass(void) {
     return bad;
 }
 
+/* An app block whose mapping is not there when the image restores: at the text anchor's flush
+   (and the shared cache's) a user record with no mapping stays pending; when the app's page is
+   later looked up at a new VA and a new physical page, the record matches its bytes and offset
+   in the page, slides its pool/targets, and its native words run without a plan replay. */
+static int test_user_lazy_restore(void) {
+    static HvMachine m;
+    static HvCpu init, expected, jit, again;
+    setenv("HV_JIT_IMAGE", "1", 1);
+    unsetenv("HV_PIN_MB");
+    if (hv_machine_init(&m, 16u << 20)) return 1;
+    uint8_t *stack, *buf;
+    add_test_ram(&m, &stack, &buf);
+    static const TestProgram orig = TEST_PROGRAM(condbr);
+    size_t len = (size_t)((const char *)orig.end - (const char *)orig.start);
+    memcpy(buf, orig.start, len);
+    TestProgram up = {"condbr-app", orig.native, buf, buf + len};
+    uint64_t base = (uint64_t)(uintptr_t)buf & ~0x3fffull;
+    uint64_t span = 65536;
+    m.map_anchors[0].base = base;
+    m.map_anchors[0].span = span;
+    m.map_anchors[0].pinned = 0;
+    __atomic_store_n(&m.nmap_anchors, 1, __ATOMIC_RELEASE);
+    uint64_t anchor = 0xfffffe0000000000ull;
+    int bad = cache_ready(&m, anchor) != 0;
+    uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    memset(&init, 0, sizeof init);
+    seed_cpu(&init, 31, sp);
+    run_native(&up, &init, &expected, NULL);
+    if (!bad) bad = run_jit(&m, &up, &init, &jit, at_el0);
+    if (!bad) bad = compare_cpus("condbr-app", &expected, &jit);
+    bad |= placed_blocks(&m) == 0;
+    const char *path = "build/test-jit-image-app.jit";
+    m.trans_cache_path = strdup("build/test-jit-image-app");
+    if (!m.trans_cache_path) exit(1);
+    remove(path);
+    if (!bad) bad = hv_jit_image_save(&m, path, hv_machine_cache_fingerprint(&m)) != 0;
+    if (!bad) hv_flush_blocks(&m);
+    /* No mapping yet: every user record stays pending in the image kept for its app. */
+    __atomic_store_n(&m.nmap_anchors, 0, __ATOMIC_RELEASE);
+    m.anchor_epoch++;
+    m.text_anchor = anchor;
+    hv_trans_cache_set_anchor(&m.trans_cache, anchor);
+    uint64_t before = m.stats.image_blocks;
+    m.image_asked = 1;
+    if (!bad) hv_jit_image_due_stw(&m, &jit);
+    bad |= m.stats.image_blocks != before || placed_blocks(&m) != 0;
+    bad |= m.image_user == NULL;
+    /* The app maps later: same bytes at a new VA and a new physical page. */
+    uint8_t *nbuf = aligned_alloc(16384, 65536);
+    if (!nbuf) exit(1);
+    memset(nbuf, 0, 65536);
+    memcpy(nbuf, orig.start, len);
+    uint64_t nbase = (uint64_t)(uintptr_t)nbuf;
+    bad |= nbase == base;
+    if (hv_machine_add_ram(&m, nbase, 65536, nbuf, 1) != 0) exit(1);
+    m.map_anchors[0].base = nbase & ~0x3fffull;
+    m.map_anchors[0].span = span;
+    m.map_anchors[0].pinned = 0;
+    __atomic_store_n(&m.nmap_anchors, 1, __ATOMIC_RELEASE);
+    m.anchor_epoch++;
+    TestProgram moved = {"condbr-app-moved", orig.native, nbuf, nbuf + len};
+    run_native(&moved, &init, &expected, NULL);
+    m.stats_interval = 1000000;
+    m.stats.cache_replays = 0;
+    uint64_t ibefore = m.stats.image_blocks;
+    if (!bad) bad = run_jit(&m, &moved, &init, &again, at_el0);
+    if (!bad) bad = compare_cpus("condbr-app-moved", &expected, &again);
+    bad |= m.stats.image_blocks <= ibefore;
+    bad |= m.stats.cache_replays != 0; /* the retained image answered, not the plan */
+    /* The block has no plan under this page's new physical address; the save finds its plan by
+       content (core/trans_cache.c) and captures it again, so the next boot keeps the native code. */
+    if (!bad) bad = hv_jit_image_save(&m, "build/test-jit-image-app2.bin", hv_machine_cache_fingerprint(&m)) != 0;
+    if (bad)
+        printf("  lazy app: blocks %llu, pending %d, replays %llu\n",
+               (unsigned long long)(m.stats.image_blocks - ibefore), m.image_user != NULL,
+               (unsigned long long)m.stats.cache_replays);
+    hv_trans_cache_free(&m.trans_cache);
+    hv_machine_free(&m);
+    free(stack);
+    free(buf);
+    free(nbuf);
+    printf("an app's blocks come back from the retained image at its new mapping: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0); /* a crash's last line still shows */
     int bad = 0;
@@ -539,6 +624,7 @@ int main(void) {
     bad |= test_pinned_tier();
     bad |= test_image_grow();
     bad |= test_user_second_pass();
+    bad |= test_user_lazy_restore();
     free(saved_words);
     printf("%s\n", bad ? "FAIL" : "ok");
     return bad;

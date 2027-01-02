@@ -257,9 +257,9 @@ static uint64_t acknowledge(HvGic *g, int c, int grp) {
     int i = hppi(g, c, 1);
     if (i == SPURIOUS || group_of(g, c, i) != grp) return SPURIOUS;
     HvGicCpu *k = &g->cpu[c];
-    uint32_t b = bit32(i);
     int prio;
     if (i < 32) {
+        uint32_t b = bit32(i);
         k->active |= b;
         k->latch &= ~b;
         prio = k->priority[i];

@@ -619,8 +619,6 @@ static void *input_thread(void *unused) {
             fprintf(stderr, "hengevm: usb-touch accepted=%d\n",
                     valid && hv_xhci_touchscreen_report(board.usb, report));
         }
-        else if (sscanf(line, "click %d %d", &x, &y) == 2) pointer_to(x, y), click_here();
-        else if (sscanf(line, "move %d %d", &x, &y) == 2) pointer_to(x, y);
         /* Input reaches the efficiency cores' policy (HvQos) as the app's does: moves as the pointer, the rest as input. */
         if (sscanf(line, "click %d %d", &x, &y) == 2) hv_qos_input(hv_vm_machine()), pointer_to(x, y), click_here();
         else if (sscanf(line, "move %d %d", &x, &y) == 2) hv_qos_pointer(hv_vm_machine()), pointer_to(x, y);
@@ -867,11 +865,12 @@ static void *input_thread(void *unused) {
             }
             HvVmapple *bd = hv_vm_board();
             int n = 0;
-            for (uint64_t i = 0; wn && i + wn + 64 < bd->ram_size && n < 8; i += 4) {
+            for (uint64_t i = 0; wn && i + wn <= bd->ram_size && n < 8; i += 4) {
                 if (memcmp(bd->ram + i, want, wn)) continue;
                 n++;
                 fprintf(stderr, "ram %llx:", (unsigned long long)(0x70000000ull + i));
-                for (int k = 0; k < 96; k++) fprintf(stderr, "%s%02x", k % 32 == 0 ? " " : "", bd->ram[i + k]);
+                for (int k = 0; k < 96 && i + (uint64_t)k < bd->ram_size; k++)
+                    fprintf(stderr, "%s%02x", k % 32 == 0 ? " " : "", bd->ram[i + k]);
                 fprintf(stderr, "\n");
             }
             fprintf(stderr, "hengevm: find: %d places\n", n);

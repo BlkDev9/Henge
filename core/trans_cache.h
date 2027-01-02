@@ -140,9 +140,11 @@
    part (a process that died between them) is refused before its words are placed. Version 4 is the bump that
    follows the record carrying the text anchor of the boot that appended it (the field at record offset 40, the
    sum moving to 48): a version 3 record carries no anchor, and the ring's oldest records are from boots whose
-   kernel image sat elsewhere. */
+   kernel image sat elsewhere. Version 5 keys the directory by the block's in-page address and anchor space
+   rather than va - anchor: a mapping's anchor base can change from boot to boot as pages fault in, and a
+   version 4 directory would not name those records at the new offset. */
 #define HV_TRANS_SPILL_MAGIC   0x50535648u   /* "HVSP" */
-#define HV_TRANS_SPILL_VERSION 4u
+#define HV_TRANS_SPILL_VERSION 5u
 
 /* The emitter's own limits (core/translate.c: MAX_WORDS, MAX_LITS, MAX_RELS, MAX_OOL). A plan
    outside them is refused, so a damaged file cannot make placement walk off its buffers. */

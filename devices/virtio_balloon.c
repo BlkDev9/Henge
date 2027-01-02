@@ -93,6 +93,7 @@ static void notify(HvVirtio *v, int q) {
         hv_virtq_push(v, q, &e, 0);
         any = 1;
     }
+    if (r < 0) { hv_virtq_push(v, q, &e, 0); any = 1; } /* a broken chain was taken: give the head back */
     if (any) hv_virtio_interrupt(v);
 }
 

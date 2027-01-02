@@ -22,6 +22,7 @@
 #include <time.h>
 
 #define MAX_QUERY 512
+#define FRAME_MAX (14 + 60 + 8 + MAX_QUERY)
 #define MAX_ANSWERS 64
 #define MAX_RDATA 1024
 #define MAX_INFLIGHT 64
@@ -35,7 +36,7 @@ typedef struct {
 
 typedef struct {
     HvDnsSend send;
-    uint8_t frame[14 + 60 + 8 + MAX_QUERY]; /* the guest's query, for its addresses (and to hand back) */
+    uint8_t frame[FRAME_MAX]; /* the guest's query, for its addresses (and to hand back) */
     uint32_t len;
     uint32_t ip_off, udp_off, dns_off, qend; /* offsets into frame; qend: the end of the question */
     uint16_t qtype, qclass, udp_max;
@@ -275,7 +276,7 @@ int hv_dns_proxy_take(const uint8_t *p, uint32_t len, HvDnsSend send) {
     if (ip[16] != 10 || ip[17] != 0 || ip[18] != 2 || ip[19] != 3) return 0; /* to 10.0.2.3 */
     if ((rd16(ip + 6) & 0x3fff) != 0) return 0;                            /* fragments: libslirp's */
     uint32_t iplen = rd16(ip + 2);
-    if (iplen > len - 14 || iplen < ihl + 8 + 12) return 0;
+    if (iplen > len - 14 || iplen < ihl + 8 + 12 || iplen > FRAME_MAX - 14) return 0;
     const uint8_t *udp = ip + ihl;
     if (rd16(udp + 2) != 53) return 0;
     uint32_t udplen = rd16(udp + 4);

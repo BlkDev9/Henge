@@ -207,7 +207,12 @@ static uint64_t take_tx(HvVirtioSnd *d) {
     HvVirtio *v = &d->vio;
     if (!(v->status & 4) || !v->q[TXQ].enabled) return UINT64_MAX;
     while (d->ptail - d->phead < HV_VSND_PENDING) {
-        if (hv_virtq_pop(v, TXQ, &d->pending[d->ptail % HV_VSND_PENDING]) <= 0) break;
+        int r = hv_virtq_pop(v, TXQ, &d->pending[d->ptail % HV_VSND_PENDING]);
+        if (r < 0) {
+            hv_virtq_push(v, TXQ, &d->pending[d->ptail % HV_VSND_PENDING], 0);
+            break;
+        }
+        if (r == 0) break;
         d->ptail++;
     }
     return fill_ring(d);
@@ -289,25 +294,27 @@ static void notify(HvVirtio *v, int q) {
     HvVirtioSnd *d = v->dev;
     static HvVirtqElem e;
     if (q == CTLQ) {
-        int any = 0;
-        while (hv_virtq_pop(v, q, &e) > 0) {
+        int any = 0, r;
+        while ((r = hv_virtq_pop(v, q, &e)) > 0) {
             hv_virtq_push(v, q, &e, control(d, &e));
             any = 1;
         }
+        if (r < 0) { hv_virtq_push(v, q, &e, 0); any = 1; }
         if (any) hv_virtio_interrupt(v);
         hv_virtio_snd_poll(d); /* a release may have freed buffers */
     } else if (q == TXQ) {
         uint64_t refill_at = take_tx(d);
         arm_wake(d, refill_at, atomic_load(&d->consumed));
     } else if (q == RXQ) { /* no input stream: hand capture buffers straight back */
-        int any = 0;
-        while (hv_virtq_pop(v, q, &e) > 0) {
+        int any = 0, r;
+        while ((r = hv_virtq_pop(v, q, &e)) > 0) {
             uint8_t st[8] = {0};
             put32(st, S_BAD_MSG);
             hv_virtq_write(v, &e, 0, st, 8);
             hv_virtq_push(v, q, &e, 8);
             any = 1;
         }
+        if (r < 0) { hv_virtq_push(v, q, &e, 0); any = 1; }
         if (any) hv_virtio_interrupt(v);
     } /* event queue: kept for events we never send */
 }

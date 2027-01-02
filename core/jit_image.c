@@ -31,7 +31,10 @@
    addresses (its own VA key, the pool's PC values, the exits' targets) by this boot's anchor less
    it. `tramp_off` is the chunk trampoline's word offset, decoded from the block's own branches to
    its chunk's shared loaders (so a chunk whose first block is missing still gets its trampoline);
-   ~0 for a block that names none. misc: maker | ninsns << 8 | flat << 16. */
+   ~0 for a block that names none. misc: maker | ninsns << 8 | flat << 16. `fp` is the 24-bit
+   fingerprint of the block's first words the user-record lookup keys on (record bytes 84..87,
+   inside the fixed 88-byte record); it is also what tells code pages sharing an in-page offset
+   apart when an app block is looked up by content. */
 typedef struct {
     uint64_t va, pa, hash, anchor, sum;
     uint32_t flags;
@@ -40,6 +43,7 @@ typedef struct {
     uint32_t pool_words, nsite, nrel;
     uint32_t tramp_off;
     uint32_t misc;
+    uint32_t fp;
 } ImgRec;
 
 /* A site in the record's data: the plan's own site record, then the site's and its conditional
@@ -57,7 +61,13 @@ _Static_assert(sizeof(ImgSite) == 24 && offsetof(ImgSite, at) == 12, "site recor
 static void put_u32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 static void put_u64(unsigned char *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i)); }
 static uint32_t get_u32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint16_t get_u16(const unsigned char *p) { return (uint16_t)((uint32_t)p[0] | (uint32_t)p[1] << 8); }
 static uint64_t get_u64(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; i--) v = v << 8 | p[i]; return v; }
+/* A record's 6-byte rel entries are not aligned in the file: read them byte by byte. */
+static HvTransCacheRel img_rel_get(const unsigned char *rel, uint32_t k) {
+    const unsigned char *p = rel + (size_t)k * 6;
+    return (HvTransCacheRel){ .at = get_u16(p), .target = get_u16(p + 2), .from_cold = p[4] };
+}
 
 /* Where a placed block's words may be: the ring's whole span may hold live code (a wrapped ring
    keeps every segment), and the pinned tier sits past it. Blocks the hash dropped are never
@@ -69,13 +79,34 @@ static int img_in_pin(const HvJitRegion *r, uint32_t off) {
 
 /* -- Capture -- */
 
-/* The ring's own state, taken in the same translation-lock hold as the hash walk. */
+/* The ring's own state, read under the translation lock before the walk. */
 typedef struct {
     uint64_t used, end, pin_used, limit;
     uint32_t capacity, seg_words, nseg, pin_words, wrapped, too_big, use_clock, evict_seq, fill_seg;
     uint8_t seg_map[HV_JIT_MAX_SEGS];
     uint32_t seg_used[HV_JIT_MAX_SEGS], seg_epoch[HV_JIT_MAX_SEGS];
 } ImgRing;
+
+/* Whether a record's extent fits the snapshot's tiers: the ring tier before its writer cursor
+   (when it has not wrapped) and the pinned tier before its own cursor. A record placed after
+   the snapshot would make the next boot refuse the whole file or overwrite restored pinned
+   code, so capture leaves it to its plan. The wrapped ring's cursor is not a bound on the ring
+   tier, but the pinned tier's cursor still is. */
+static int img_snap_part_ok(const ImgRing *ring, uint32_t off, size_t words) {
+    size_t usable = ring->limit && ring->limit < ring->capacity ? (size_t)ring->limit : (size_t)ring->capacity;
+    size_t ring_words = usable > ring->pin_words ? usable - ring->pin_words : 0;
+    if ((size_t)off >= usable) return 0;
+    if ((size_t)off < ring_words) {
+        if (words > ring_words - (size_t)off) return 0;
+        if (!ring->wrapped) {
+            if ((size_t)off >= ring->used || words > ring->used - (size_t)off) return 0;
+        }
+        return 1;
+    }
+    size_t pin_end = ring_words + ring->pin_used;
+    if ((size_t)off >= pin_end || words > pin_end - (size_t)off) return 0;
+    return 1;
+}
 
 /* The block's words, copied from the JIT region: the hot part `hot_words` and the cold part
    `cold_words` (a flat block's cold part is empty; its pool follows the hot words and comes from
@@ -152,7 +183,9 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
     uint64_t budget_ticks = budget_ms * 24000ull; /* mach_absolute_time ticks are 24 MHz here */
     ImgRing ring;
     memset(&ring, 0, sizeof ring);
-    /* The ring's own state, taken in the same translation-lock hold as the first walk. */
+    /* The ring's own state, read under the translation lock before the first batch. Each batch's
+       walk takes the lock again to copy its settled words, and the snapshot's cursors bound what
+       the next boot's restore accepts from this file. */
     hv_tr_lock(m, HV_TR_IMAGE);
     ring.used = r->used;
     ring.end = r->end;
@@ -195,26 +228,33 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
                 size_t off = (size_t)(b->code - r->base);
                 if (off >= (size_t)r->capacity) continue;
                 if (!img_in_ring(r, (uint32_t)off) && !img_in_pin(r, (uint32_t)off)) continue;
-                /* A block the writer placed after this save's ring snapshot cannot go back at its
-                   offset: the next boot would refuse the whole file for it. Left to its plan.
-                   The bound is the ring tier's alone: the pinned tier sits past the ring words,
-                   which the ring cursor is always below while it has not wrapped, so the check
-                   above would leave out every pinned block -- the 2026-12-31 log's save left out
-                   all 142110 of them that way and the dyld shared cache never reached the file.
-                   The pin tier's own cursor (ring.pin_used) bounds it, and no reset can take its
-                   space back during a save. */
-                if (!ring.wrapped && (size_t)off < hv_jit_ring_words(r) && off >= ring.used) {
-                    nskip_order++;
-                    continue;
-                }
                 /* The plan by exact key, with the bytes' hash checked against what the page holds now:
                    the association is to the bytes, not to a slot an entry could have been reused for. */
                 uint32_t ninsns = b->ninsns;
                 const uint32_t *guest = hv_phys_ptr(m, b->pa, (size_t)ninsns * 4);
                 if (!guest) continue;
                 uint64_t hash = hv_trans_cache_hash(guest, (size_t)ninsns * 4);
+                uint32_t fp_words = ((1u << HV_TLB_PAGE_BITS) - (uint32_t)(b->va & ((1u << HV_TLB_PAGE_BITS) - 1))) / 4;
+                if (fp_words > 4) fp_words = 4;
+                const uint32_t *fp_code = fp_words ? hv_phys_ptr(m, b->pa, (size_t)fp_words * 4) : NULL;
+                if (!fp_code) {
+                    fp_code = guest;
+                    fp_words = ninsns < fp_words ? ninsns : fp_words;
+                }
+                uint32_t block_fp = fp_words ? hv_trans_cache_code_fp(fp_code, fp_words) : 0;
                 uint64_t anchor = hv_map_anchor_lookup(m, b->va, !(b->flags & HV_BLOCK_EL1));
                 int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags, anchor, NULL);
+                if (idx < 0) {
+                    /* An app block put back by the retained image has no plan recorded under this
+                       boot's physical page: its plan from an earlier boot is still in the cache
+                       under the same bytes and in-page offset (core/trans_cache.c content lookup),
+                       and that plan is the one the image record's pool, sites and rels came from. */
+                    uint32_t cn = 0;
+                    uint32_t page_avail = ((1u << HV_TLB_PAGE_BITS) -
+                                           (uint32_t)(b->va & ((1u << HV_TLB_PAGE_BITS) - 1))) / 4;
+                    int ci = hv_trans_cache_find_content(c, b->va, b->flags, guest, page_avail, &cn, anchor, NULL);
+                    if (ci >= 0 && cn == ninsns) idx = ci;
+                }
                 if (idx < 0) { nskip_plan++; continue; }
                 const HvTransCacheEntry *e = &c->entries[idx];
                 if (!e->plan_len || !e->ninsns || e->ninsns != ninsns || e->hash != hash) { nskip_plan++; continue; }
@@ -222,15 +262,55 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
                 uint32_t hot_words = p->flat ? p->pool_at : p->nhot;
                 uint32_t cold_words = p->flat ? 0 : p->pool_at;
                 uint32_t cold_off = m->block_cold ? m->block_cold[b - m->blocks] : ~0u;
+                int flat = p->flat;
+                size_t pool_len = (size_t)p->npool * 2;
+                size_t hot_len = (size_t)hot_words + (flat ? pool_len : 0);
+                size_t cold_len = (size_t)cold_words + (flat ? 0 : pool_len);
                 /* A block's cold part may be its pool alone (cold_words 0, the pool at cold_off):
                    an outlined return's block is one. cold_off still names the pool's place. */
-                int cold_ok = p->flat || (cold_off != ~0u &&
-                                          (!(cold_words || p->npool) ||
-                                           (cold_off < r->capacity && (img_in_ring(r, cold_off) || img_in_pin(r, cold_off)))));
+                int hot_ok = hot_len <= r->capacity - (size_t)off;
+                int cold_ok = flat || (cold_off != ~0u && cold_off < r->capacity &&
+                                       (img_in_ring(r, cold_off) || img_in_pin(r, cold_off)) &&
+                                       cold_len <= r->capacity - (size_t)cold_off);
                 if (hot_words > HV_TRANS_CACHE_MAX_WORDS || cold_words > HV_TRANS_CACHE_MAX_WORDS ||
                     p->npool > HV_TRANS_CACHE_MAX_POOL || p->nsite > HV_TRANS_CACHE_MAX_SITES ||
-                    p->nrel > HV_TRANS_CACHE_MAX_RELS || !cold_ok ||
-                    (p->flat && !hot_words)) continue;
+                    p->nrel > HV_TRANS_CACHE_MAX_RELS || !hot_ok || !cold_ok ||
+                    (flat && !hot_words)) continue;
+                /* The chunk trampoline's word offset, from the block's own branches to its chunk's
+                   shared loaders: the placed branch's immediate reaches `tramp + rel.target`, and the
+                   trampoline starts at that less the loader's own offset in it. Every loader of the
+                   block answers the same base; one that does not is a block this build did not place.
+                   Read from the placed words in the region, before any blob is committed. */
+                uint32_t tramp_off = ~0u;
+                const unsigned char *jit_bytes = (const unsigned char *)r->base + r->rw_diff;
+                for (uint32_t k = 0; k < p->nrel; k++) {
+                    HvTransCacheRel rr = p->rel[k];
+                    uint8_t kind = rr.from_cold;
+                    if (kind != 3 && kind != 4) continue; /* REL_TRAMP_COLD, REL_TRAMP_HOT */
+                    uint32_t part_off = kind == 3 ? cold_off : (uint32_t)off;
+                    uint32_t part_words = kind == 3 ? cold_words : hot_words;
+                    if (rr.at >= part_words || (size_t)part_off + rr.at >= r->capacity) { tramp_off = ~0u; break; }
+                    uint32_t op = get_u32(jit_bytes + ((size_t)part_off + rr.at) * 4);
+                    if ((op & 0x7c000000u) != 0x14000000u) { tramp_off = ~0u; break; }
+                    uint32_t raw = op & 0x3ffffffu;
+                    int64_t imm = (int64_t)(raw & 0x1ffffffu) - (int64_t)(raw & 0x2000000u);
+                    int64_t base = (int64_t)part_off + (int64_t)rr.at + imm - (int64_t)rr.target;
+                    if (base < 0 || base + (int64_t)hv_chunk_tramp_count() > (int64_t)part_off ||
+                        base > 0xffffffffll) { tramp_off = ~0u; break; }
+                    if (tramp_off != ~0u && tramp_off != (uint32_t)base) { tramp_off = ~0u; break; }
+                    tramp_off = (uint32_t)base;
+                }
+                /* A block placed after this save's ring snapshot cannot go back at its offset: the
+                   next boot would refuse the whole file for it, or a pinned record would overwrite
+                   restored pinned code. Left to its plan. Every range of the record is checked --
+                   hot, cold, the pool that follows them, the trampoline -- against the snapshot's
+                   ring cursor (when unwrapped) and pinned cursor (always). */
+                if (!img_snap_part_ok(&ring, (uint32_t)off, hot_len) ||
+                    (!flat && !img_snap_part_ok(&ring, cold_off, cold_len)) ||
+                    (tramp_off != ~0u && !img_snap_part_ok(&ring, tramp_off, hv_chunk_tramp_count()))) {
+                    nskip_order++;
+                    continue;
+                }
                 size_t blob = (size_t)hot_words * 4 + (size_t)cold_words * 4 + (size_t)p->npool * 9 +
                               (size_t)p->nsite * 32 + (size_t)p->nrel * 6;
                 if (data_len + blobs_len + blob > budget || data_len + blobs_len + blob > 0xf0000000u) {
@@ -266,28 +346,6 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
                 }
                 memcpy(blobs + at, p->rel, (size_t)p->nrel * sizeof *p->rel);
                 at += (size_t)p->nrel * sizeof *p->rel;
-                /* The chunk trampoline's word offset, from the block's own branches to its chunk's
-                   shared loaders: the placed branch's immediate reaches `tramp + rel.target`, and the
-                   trampoline starts at that less the loader's own offset in it. Every loader of the
-                   block answers the same base; one that does not is a block this build did not place. */
-                uint32_t tramp_off = ~0u;
-                for (uint32_t k = 0; k < p->nrel; k++) {
-                    uint8_t kind = p->rel[k].from_cold;
-                    if (kind != 3 && kind != 4) continue; /* REL_TRAMP_COLD, REL_TRAMP_HOT */
-                    const uint32_t *part = (const uint32_t *)(blobs + blobs_len +
-                                         (size_t)(kind == 3 ? hot_words * 4 : 0));
-                    uint32_t part_off = kind == 3 ? cold_off : (uint32_t)off;
-                    uint32_t part_words = kind == 3 ? cold_words : hot_words;
-                    if (p->rel[k].at >= part_words) { tramp_off = ~0u; break; }
-                    uint32_t op = part[p->rel[k].at];
-                    if ((op & 0x7c000000u) != 0x14000000u) { tramp_off = ~0u; break; }
-                    int64_t imm = (int64_t)(op & 0x3ffffffu) << 38 >> 38;
-                    int64_t base = (int64_t)part_off + (int64_t)p->rel[k].at + imm - (int64_t)p->rel[k].target;
-                    if (base < 0 || base + (int64_t)hv_chunk_tramp_count() > (int64_t)part_off ||
-                        base > 0xffffffffll) { tramp_off = ~0u; break; }
-                    if (tramp_off != ~0u && tramp_off != (uint32_t)base) { tramp_off = ~0u; break; }
-                    tramp_off = (uint32_t)base;
-                }
                 if (recn + 2 > brecs_cap) {
                     size_t want = brecs_cap ? brecs_cap * 2 : BATCH * 2;
                     ImgRec *grown = realloc(brecs, want * sizeof *brecs);
@@ -304,7 +362,8 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
                                           .pool_words = p->npool, .nsite = p->nsite, .nrel = p->nrel,
                                           .tramp_off = tramp_off,
                                           .misc = (uint32_t)b->maker | (uint32_t)ninsns << 8 |
-                                                  (uint32_t)(p->flat ? 0x10000u : 0u) };
+                                                  (uint32_t)(p->flat ? 0x10000u : 0u),
+                                          .fp = block_fp };
                 blobs_len = at;
             }
             if (!ok) break;
@@ -333,6 +392,7 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
                 put_u32(rec + 72, rc->nrel);
                 put_u32(rec + 76, rc->tramp_off);
                 put_u32(rec + 80, rc->misc);
+                put_u32(rec + 84, rc->fp);
                 if (fwrite(rec, 1, sizeof rec, rf) != sizeof rec) ok = 0;
             }
             data_len += blobs_len;
@@ -395,15 +455,18 @@ int hv_jit_image_save(HvMachine *m, const char *path, uint64_t fingerprint) {
 /* -- Restore -- */
 
 /* Post the ask: the stop-the-world hook picks it up at the next flush, with every CPU parked.
-   A flush of another kind being pending is fine: the hook runs after that flush's work too. */
+   The stop must be a full flush, because only that resets the region and runs the hook after its
+   work; an eviction already pending is upgraded to one. */
 static void image_post_ask(HvMachine *m) {
     int none = 0;
     if (!__atomic_compare_exchange_n(&m->image_asked, &none, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
-    none = 0;
-    /* A full flush: the region is reset for the image. One already asked for (an eviction, a
-       flush from elsewhere) is left alone -- its stop runs the due hook after its work. */
-    if (__atomic_compare_exchange_n(&m->flush_pending, &none, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-        hv_machine_kick_all(m);
+    int pending = __atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST);
+    for (;;) {
+        if (pending == 1) break; /* a full flush is already pending */
+        int want = 1;
+        if (__atomic_compare_exchange_n(&m->flush_pending, &pending, want, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) break;
+    }
+    hv_machine_kick_all(m);
 }
 
 /* The ask: once per boot, posted when the text anchor is found (host/legacy_vmm.c). */
@@ -529,13 +592,14 @@ static void img_write(const HvJitRegion *r, uint32_t word_off, const void *src, 
    (core/translate.c -- the opcode preserved, the immediate replaced). `plan_word` is the word as
    the plan keeps it (pre-patch), which is also the fallback when no rel names it (a branch whose
    two ends sit in one part was put right when it was emitted) or the reach is gone. */
-static uint32_t rel_placed(const ImgRec *rc, const HvTransCacheRel *rel, uint32_t nrel,
+static uint32_t rel_placed(const ImgRec *rc, const unsigned char *rel, uint32_t nrel,
                            int in_cold, uint32_t at, uint32_t plan_word) {
     for (uint32_t q = 0; q < nrel; q++) {
-        if (rel[q].from_cold > 1u || rel[q].from_cold != (in_cold ? 1u : 0u) || rel[q].at != at) continue;
-        int64_t off = rel[q].from_cold == 0
-            ? (int64_t)(rc->cold_off + rel[q].target) - (int64_t)(rc->hot_off + at)
-            : (int64_t)(rc->hot_off + rel[q].target) - (int64_t)(rc->cold_off + at);
+        HvTransCacheRel r = img_rel_get(rel, q);
+        if (r.from_cold > 1u || r.from_cold != (in_cold ? 1u : 0u) || r.at != at) continue;
+        int64_t off = r.from_cold == 0
+            ? (int64_t)(rc->cold_off + r.target) - (int64_t)(rc->hot_off + at)
+            : (int64_t)(rc->hot_off + r.target) - (int64_t)(rc->cold_off + at);
         if (off < -(1 << 25) || off >= (1 << 25)) return plan_word;
         uint32_t op = plan_word;
         if ((op & 0x7c000000u) == 0x14000000u) return (op & 0xfc000000u) | (uint32_t)(off & 0x3ffffff);
@@ -547,9 +611,14 @@ static uint32_t rel_placed(const ImgRec *rc, const HvTransCacheRel *rel, uint32_
 
 /* The pool as this boot needs it, from the plan's values and kinds: use_plan's loop
    (core/translate.c) for a plan answered at its own physical page -- host pointers rebuilt, the
-   PC-built guest addresses moved by the slide, constants and exec keys left. */
+   PC-built guest addresses moved by the slide, constants and exec keys left. A block whose page
+   sits at another physical address this boot (an app's page is newly allocated) moves the host
+   pointers that name its page by the same page delta use_plan refuses or moves. */
 static int restore_pool(HvMachine *m, const unsigned char *vals, const unsigned char *kinds,
-                        uint32_t npool, uint64_t slide) {
+                        uint32_t npool, uint64_t slide, uint64_t from_pa, uint64_t to_pa) {
+    const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
+    const int moved = to_pa != from_pa;
+    const uint64_t delta = to_pa - from_pa;
     for (uint32_t k = 0; k < npool; k++) {
         uint8_t kind = kinds[k];
         uint64_t v = get_u64(vals + (size_t)k * 8);
@@ -563,6 +632,20 @@ static int restore_pool(HvMachine *m, const unsigned char *vals, const unsigned 
         if (region >= (uint32_t)m->nram) return 1;
         const HvRam *r = &m->ram[region];
         if (!r->host) return 1;
+        if (moved) {
+            if (to_pa < r->pa || to_pa - r->pa >= r->size) return 1;
+            if (v == 0) {
+                R.pool[k] = (uint64_t)(uintptr_t)((kind & 0x80u) ? r->code_pages : r->host);
+                continue;
+            }
+            if (!(kind & 0x80u)) {
+                if (((r->pa + v) & ~page_mask) != (from_pa & ~page_mask)) return 1;
+                v += delta;
+            } else {
+                if (r->pa + (v << HV_TLB_PAGE_BITS) != from_pa) return 1;
+                v += delta >> HV_TLB_PAGE_BITS;
+            }
+        }
         R.pool[k] = (kind & 0x80u) ? (uint64_t)(uintptr_t)(r->code_pages + v) : (uint64_t)(uintptr_t)(r->host + v);
     }
     return 0;
@@ -578,8 +661,27 @@ static int restore_pool(HvMachine *m, const unsigned char *vals, const unsigned 
 
 static int img_why;
 #define IMG_OUT(id) do { img_why = (id); return -1; } while (0)
+/* Whether an extent lies inside the image's extent without crossing from the ring tier into the
+   pinned tier. `img_ring` is the image's ring-tier length, `img_usable` its whole extent. */
+static int img_part_range_bad(size_t off, size_t words, size_t img_ring, size_t img_usable) {
+    if (off >= img_usable || words > img_usable - off) return 1;
+    if (off < img_ring && words > img_ring - off) return 1;
+    return 0;
+}
+/* The same, and the snapshot's cursors: the unpinned ring before its writer cursor while it has
+   not wrapped, and the pinned tier before its own cursor always. */
+static int img_snap_range_bad(size_t off, size_t words, size_t img_ring, size_t img_usable,
+                              uint64_t used64, uint64_t pin_used64, int wrapped) {
+    if (img_part_range_bad(off, words, img_ring, img_usable)) return 1;
+    if (off < img_ring) {
+        if (!wrapped && (off >= used64 || words > used64 - off)) return 1;
+        return 0;
+    }
+    uint64_t pin_end = (uint64_t)img_ring + pin_used64;
+    return off >= pin_end || words > pin_end - off;
+}
 static int64_t restore_check_real(HvMachine *m, HvCpu *cpu, const ImgRec *rc, const unsigned char *blob,
-                                  uint64_t *pa_out, size_t img_usable) {
+                                  uint64_t *pa_out, size_t img_usable, size_t img_ring) {
     img_why = 0;
     uint32_t ninsns = (rc->misc >> 8) & 0xffu;
     int flat = (rc->misc >> 16) & 1u;
@@ -590,19 +692,27 @@ static int64_t restore_check_real(HvMachine *m, HvCpu *cpu, const ImgRec *rc, co
         IMG_OUT(2);
     if (flat ? !rc->hot_words : rc->cold_off == ~0u) IMG_OUT(3);
     /* The record's words sat in the image's own extent (its ring tier or its pinned tier): the
-       bound is the image's, since this boot may have taken the image from a smaller region. */
-    if (rc->hot_off >= img_usable) IMG_OUT(4);
-    /* A non-flat block's cold part may be its pool alone (cold_words 0, the pool at cold_off). */
-    if (!flat && (rc->cold_words || rc->pool_words) &&
-        (rc->cold_off == ~0u || rc->cold_off >= img_usable))
+       bound is the image's, since this boot may have taken the image from a smaller region.
+       Every part's full extent is checked, including a cold part that is its pool alone. */
+    size_t pool_len = (size_t)rc->pool_words * 2;
+    if (img_part_range_bad((size_t)rc->hot_off, (size_t)rc->hot_words + (flat ? pool_len : 0),
+                           img_ring, img_usable))
+        IMG_OUT(4);
+    if (!flat && (rc->cold_off == ~0u ||
+                  img_part_range_bad((size_t)rc->cold_off, (size_t)rc->cold_words + pool_len,
+                                     img_ring, img_usable)))
         IMG_OUT(5);
     /* A trampoline sits wholly before the block that named it, in the region. */
-    if (rc->tramp_off != ~0u &&
-        (rc->tramp_off + hv_chunk_tramp_count() > rc->hot_off &&
-         (rc->cold_off == ~0u || rc->tramp_off + hv_chunk_tramp_count() > rc->cold_off)))
-        IMG_OUT(6);
+    size_t tramp_words = hv_chunk_tramp_count();
+    if (rc->tramp_off != ~0u) {
+        if (img_part_range_bad((size_t)rc->tramp_off, tramp_words, img_ring, img_usable)) IMG_OUT(6);
+        size_t tend = (size_t)rc->tramp_off + tramp_words;
+        if (tend > (size_t)rc->hot_off &&
+            (rc->cold_off == ~0u || tend > (size_t)rc->cold_off))
+            IMG_OUT(6);
+    }
     /* The pool sits at an 8-byte boundary in the emitter's layout; anything else is not one of ours. */
-    uint32_t pool_at = flat ? rc->hot_off + rc->hot_words : rc->cold_off + rc->cold_words;
+    size_t pool_at = flat ? (size_t)rc->hot_off + rc->hot_words : (size_t)rc->cold_off + rc->cold_words;
     if (rc->pool_words && (pool_at & 1u)) IMG_OUT(7);
     /* The slide: this boot's anchor for the mapping less the one the plan was recorded under.
        A user mapping that moved has no record of where to: the block's key is its own VA, so
@@ -647,7 +757,8 @@ static int64_t restore_check_real(HvMachine *m, HvCpu *cpu, const ImgRec *rc, co
     }
     *pa_out = pa_now;
     /* The pool's kinds must all be ones this build moves. */
-    if (restore_pool(m, BLOB_VALS(rc, blob), BLOB_KINDS(rc, blob), rc->pool_words, (uint64_t)slide) != 0) IMG_OUT(12);
+    if (restore_pool(m, BLOB_VALS(rc, blob), BLOB_KINDS(rc, blob), rc->pool_words, (uint64_t)slide,
+                     rc->pa, pa_now) != 0) IMG_OUT(12);
     /* The sites: each a word of one part (a branch) and, when it has one, a conditional branch
        that retargets, and a stub inside the part's words. A record that does not fit is the plan
        replay's to place instead. */
@@ -690,8 +801,8 @@ static int img_tramp_cmp(const void *a, const void *b) {
 
 /* The same check, saying which one refused a record when HV_JIT_IMAGE_DEBUG is set. */
 static int64_t restore_check(HvMachine *m, HvCpu *cpu, const ImgRec *rc, const unsigned char *blob,
-                             uint64_t *pa_out, size_t img_usable) {
-    int64_t r = restore_check_real(m, cpu, rc, blob, pa_out, img_usable);
+                             uint64_t *pa_out, size_t img_usable, size_t img_ring) {
+    int64_t r = restore_check_real(m, cpu, rc, blob, pa_out, img_usable, img_ring);
     if (r < 0 && getenv("HV_JIT_IMAGE_DEBUG"))
         fprintf(stderr, "jit image: record va %llx pa %llx refused (why %d: hot %u at %u, cold %u at %u, %u sites, %u rels, tramp %x)\n",
                 (unsigned long long)rc->va, (unsigned long long)rc->pa, img_why, rc->hot_words, rc->hot_off,
@@ -735,8 +846,105 @@ static int geometry_mismatch(HvMachine *m, const unsigned char *map, ImgGeom *im
     return used > img->ring || end > img->ring || pin_used > img->pin;
 }
 
+/* -- User blocks kept for restore when their mapping appears -- */
+
+/* The records of a boot image that are user code and were not mapped yet when the image was
+   restored: an app starts later, so its pages hold none of last boot's bytes at the text anchor
+   or the dyld shared cache's flush. The image stays mapped, its placed words stay at the offsets
+   the image gave them, and each pending record is filed under (in-page offset, flags, first-words
+   fingerprint): when the block is first looked up its bytes match the record and its native
+   words are written back in place, rather than replaying the plan. */
+typedef struct {
+    unsigned char *map;
+    size_t len, data_len, img_usable, img_ring;
+    uint32_t shift_by, seg_words, nseg;
+    size_t ring_words, pin_words;
+    uint32_t jit_gen;
+    uint32_t epoch[HV_JIT_MAX_SEGS];
+    ImgRec *recs;
+    size_t nrec;
+    uint8_t *pending;
+    uint32_t *head;
+    size_t head_size;
+    uint32_t *next;
+    size_t pending_count;
+} ImgUserCtx;
+
+void hv_jit_image_free(HvMachine *m) {
+    if (!m || !m->image_user) return;
+    ImgUserCtx *ctx = m->image_user;
+    m->image_user = NULL;
+    if (ctx->map) munmap(ctx->map, ctx->len);
+    free(ctx->recs);
+    free(ctx->pending);
+    free(ctx->head);
+    free(ctx->next);
+    free(ctx);
+}
+
+static uint64_t img_content_key(uint64_t va, uint32_t flags, uint32_t fp) {
+    uint64_t off = va & ((1ull << HV_TLB_PAGE_BITS) - 1u);
+    uint64_t k = (off >> 2) * UINT64_C(0x9e3779b97f4a7c15) ^ (uint64_t)flags * UINT64_C(0x165667b19e3779f9);
+    k ^= k >> 29;
+    if (fp) k ^= (uint64_t)fp * UINT64_C(0x9e3779b97f4a7c15);
+    return k;
+}
+
+/* A user record with no mapping yet at this restore: why 11 is the anchor check (the old VA is
+   not in today's anchored mappings), why 10 is the walk/hash check (the old VA is unmapped, or
+   something else sits there now). Either can match once the app is running. */
+static int img_user_pending_why(int why) {
+    return why == 10 || why == 11;
+}
+
+/* Takes ownership of map and recs when it returns >0 (pending records exist). Returns 0 when no
+   user record is pending (caller still owns map and recs), -1 on allocation failure. */
+static int img_user_ctx_build(HvMachine *m, unsigned char *map, size_t len, ImgRec *recs, size_t nrec,
+                              const int64_t *slides, const uint8_t *whys, const ImgGeom *img,
+                              size_t shift_by, size_t data_len) {
+    size_t np = 0;
+    for (size_t i = 0; i < nrec; i++)
+        if (!(recs[i].flags & HV_BLOCK_EL1) && slides[i] < 0 && img_user_pending_why(whys[i])) np++;
+    if (!np) return 0;
+    ImgUserCtx *ctx = calloc(1, sizeof *ctx);
+    uint8_t *pending = calloc(nrec ? nrec : 1, 1);
+    uint32_t *next = calloc(nrec ? nrec : 1, sizeof *next);
+    size_t hs = 64;
+    while (hs < np * 2) hs <<= 1;
+    uint32_t *head = calloc(hs, sizeof *head);
+    if (!ctx || !pending || !next || !head) {
+        free(ctx); free(pending); free(next); free(head);
+        return -1;
+    }
+    ctx->map = map; ctx->len = len; ctx->recs = recs; ctx->nrec = nrec;
+    ctx->pending = pending; ctx->head = head; ctx->head_size = hs; ctx->next = next;
+    ctx->data_len = data_len;
+    ctx->img_usable = img->usable;
+    ctx->img_ring = img->ring;
+    ctx->shift_by = (uint32_t)shift_by;
+    ctx->seg_words = (uint32_t)m->jit.seg_words;
+    ctx->nseg = m->jit.nseg;
+    ctx->ring_words = hv_jit_ring_words(&m->jit);
+    ctx->pin_words = hv_jit_pin_words(&m->jit);
+    ctx->jit_gen = (uint32_t)m->jit_gen;
+    for (uint32_t k = 0; k < HV_JIT_MAX_SEGS; k++) ctx->epoch[k] = m->jit.seg_epoch[k];
+    for (size_t i = 0; i < nrec; i++) {
+        if (!(recs[i].flags & HV_BLOCK_EL1) && slides[i] < 0 && img_user_pending_why(whys[i])) {
+            pending[i] = 1;
+            size_t slot = (size_t)(img_content_key(recs[i].va, recs[i].flags, recs[i].fp) & (hs - 1));
+            next[i] = head[slot];
+            head[slot] = (uint32_t)i + 1u;
+            ctx->pending_count++;
+        }
+    }
+    m->image_user = ctx;
+    return (int)ctx->pending_count;
+}
+
 int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fingerprint) {
-    if (!m || !cpu || !path || !*path) return -1;
+    if (!m) return -1;
+    hv_jit_image_free(m); /* a previous pass's pending records give way to this pass's */
+    if (!cpu || !path || !*path) return -1;
     HvJitRegion *r = &m->jit;
     if (!r->base || !r->capacity) return -1;
     uint64_t t0 = mach_absolute_time();
@@ -751,11 +959,13 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
     int failed = 1;
     int said_nothing = 0;
     const char *why = "refused";
-    size_t nrec = 0, nbad = 0, nslotless = 0, nopublish = 0;
+    size_t nrec = 0, nslotless = 0;
     ImgRec *recs = NULL;
     int64_t *slides = NULL;
     ImgRec **order = NULL;
     uint64_t *pas = NULL;
+    uint8_t *whys = NULL;
+    size_t pending = 0;
     do {
         if (get_u32(map + 0) != IMG_MAGIC || get_u32(map + 4) != IMG_VERSION) { why = "not an image"; break; }
         if (get_u64(map + 8) != fingerprint) { why = "another build's, another settings set's or another guest's"; break; }
@@ -773,9 +983,11 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
         slides = malloc(nrec * sizeof *slides);
         order = malloc(nrec * sizeof *order);
         pas = malloc(nrec * sizeof *pas);
-        if (!recs || !slides || !order || !pas) { why = "out of memory"; break; }
+        whys = calloc(nrec ? nrec : 1, 1);
+        if (!recs || !slides || !order || !pas || !whys) { why = "out of memory"; break; }
         const unsigned char *recbytes = map + IMG_HEAD + data_len;
         uint64_t used64 = get_u64(map + 32);
+        uint64_t pin_used64 = get_u64(map + 48);
         int wrapped = (int)get_u32(map + 80);
         size_t nsites = 0;
         int recs_ok = 1;
@@ -798,6 +1010,7 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
             rc->nrel = get_u32(rb + 72);
             rc->tramp_off = get_u32(rb + 76);
             rc->misc = get_u32(rb + 80);
+            rc->fp = get_u32(rb + 84);
             size_t blob = (size_t)rc->hot_words * 4 + (size_t)rc->cold_words * 4 + (size_t)rc->pool_words * 9 +
                           (size_t)rc->nsite * 32 + (size_t)rc->nrel * 6;
             if ((size_t)rc->data_off + blob > data_len) {
@@ -812,17 +1025,22 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
             }
             /* An unwrapped ring has no code past the writer's position in the ring tier, and the
                pinned tier none past its own cursor (the head's pin_used, +48): a record beyond
-               its tier's bound is not one of ours. The tiers are the image's own: a boot with a
-               bigger ring takes an image whose pinned tier sits lower. */
-            if (!wrapped) {
-                uint64_t pin_used64 = get_u64(map + 48);
-                int bad = (size_t)rc->hot_off < img_ring ? rc->hot_off >= used64
-                    : (size_t)(rc->hot_off - img_ring) >= pin_used64;
-                if (!bad && rc->cold_words)
-                    bad = (size_t)rc->cold_off < img_ring ? rc->cold_off >= used64
-                        : (size_t)(rc->cold_off - img_ring) >= pin_used64;
-                if (bad) { recs_ok = 0; break; }
-            }
+               its tier's bound is not one of ours, and the pinned bound holds even when wrapped.
+               The tiers are the image's own: a boot with a bigger ring takes an image whose pinned
+               tier sits lower. Every part's full extent is checked, including a cold part whose
+               words are its pool alone. */
+            int flat = (rc->misc >> 16) & 1u;
+            size_t pool_len = (size_t)rc->pool_words * 2;
+            int bad = img_snap_range_bad(rc->hot_off, (size_t)rc->hot_words + (flat ? pool_len : 0),
+                                         img.ring, img.usable, used64, pin_used64, wrapped);
+            if (!bad && !flat && (rc->cold_words || rc->pool_words))
+                bad = rc->cold_off == ~0u ||
+                      img_snap_range_bad(rc->cold_off, (size_t)rc->cold_words + pool_len,
+                                         img.ring, img.usable, used64, pin_used64, wrapped);
+            if (!bad && rc->tramp_off != ~0u)
+                bad = img_snap_range_bad(rc->tramp_off, hv_chunk_tramp_count(),
+                                         img.ring, img.usable, used64, pin_used64, wrapped);
+            if (bad) { recs_ok = 0; break; }
             nsites += rc->nsite;
             order[i] = rc;
         }
@@ -831,10 +1049,12 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
            keeps the region as the flush left it. */
         size_t nrestore = 0;
         for (size_t i = 0; i < nrec; i++) {
-            slides[i] = restore_check(m, cpu, &recs[i], map + IMG_HEAD + recs[i].data_off, &pas[i], img.usable);
+            slides[i] = restore_check(m, cpu, &recs[i], map + IMG_HEAD + recs[i].data_off, &pas[i], img.usable, img.ring);
+            whys[i] = (uint8_t)img_why;
             if (slides[i] >= 0) nrestore++;
+            else if (!(recs[i].flags & HV_BLOCK_EL1) && img_user_pending_why(img_why)) pending++;
         }
-        if (!nrestore) { said_nothing = 1; failed = 0; why = "nothing restorable (pages moved on, or no anchor yet)"; break; }
+        if (!nrestore && !pending) { said_nothing = 1; failed = 0; why = "nothing restorable (pages moved on, or no anchor yet)"; break; }
         if (restore_scratch(nrec, nsites) != 0) { why = "out of memory"; break; }
         /* The ring as the recording boot left it: the writer's position, the oldest code kept, the
            segments' map, epochs and stamps. From here reservations continue after the extent.
@@ -869,9 +1089,12 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
            nothing in it reaches the trampoline. A pinned tier's trampoline is written at the
            tier's place in this boot (the shift below). */
         {
-            qsort(order, nrec, sizeof *order, img_tramp_cmp);
+            size_t norder = 0;
+            for (size_t i = 0; i < nrec; i++)
+                if (slides[i] >= 0) order[norder++] = &recs[i];
+            qsort(order, norder, sizeof *order, img_tramp_cmp);
             uint32_t last = ~0u;
-            for (size_t i = 0; i < nrec; i++) {
+            for (size_t i = 0; i < norder; i++) {
                 const ImgRec *rc = order[i];
                 if (rc->tramp_off == ~0u || rc->tramp_off == last) continue;
                 uint32_t at = rc->tramp_off >= img_ring ? rc->tramp_off + (uint32_t)shift_by : rc->tramp_off;
@@ -880,9 +1103,10 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
             }
         }
         /* The blocks: bytes where they were, pool and stubs as this boot needs them, then published. */
+        size_t npublished = 0;
         for (size_t i = 0; i < nrec; i++) {
             const ImgRec *rc = &recs[i];
-            if (slides[i] < 0) { nbad++; continue; }
+            if (slides[i] < 0) continue;
             uint64_t slide = (uint64_t)slides[i];
             int flat = (rc->misc >> 16) & 1u;
             uint32_t maker = rc->misc & 0xffu, ninsns = (rc->misc >> 8) & 0xffu;
@@ -922,14 +1146,15 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
                sites back to their pre-patch words, the stubs naming this boot's slots. */
             img_write(r, g.hot_off, blob, (size_t)rc->hot_words * 4);
             if (rc->cold_words) img_write(r, g.cold_off, blob + (size_t)rc->hot_words * 4, (size_t)rc->cold_words * 4);
-            restore_pool(m, BLOB_VALS(rc, blob), BLOB_KINDS(rc, blob), rc->pool_words, slide);
-            const HvTransCacheRel *rel = (const HvTransCacheRel *)(sites + (size_t)rc->nsite * 32);
+            restore_pool(m, BLOB_VALS(rc, blob), BLOB_KINDS(rc, blob), rc->pool_words, slide, rc->pa, pa);
+            const unsigned char *rel = sites + (size_t)rc->nsite * 32;
             for (uint32_t k = 0; k < rc->nrel; k++) {
-                if (rel[k].from_cold != 2 || rel[k].at >= rc->pool_words) continue; /* REL_POOL_PATCH */
-                R.pool[rel[k].at] = (R.pool[rel[k].at] & ~0xffffffffull) | (uint64_t)(g.hot_off + rel[k].target);
+                HvTransCacheRel r = img_rel_get(rel, k);
+                if (r.from_cold != 2 || r.at >= rc->pool_words) continue; /* REL_POOL_PATCH */
+                R.pool[r.at] = (R.pool[r.at] & ~0xffffffffull) | (uint64_t)(g.hot_off + r.target);
             }
-            uint32_t pool_at = flat ? g.hot_off + rc->hot_words : g.cold_off + rc->cold_words;
-            if (rc->pool_words) img_write(r, pool_at, R.pool, (size_t)rc->pool_words * 8);
+            size_t pool_at = flat ? (size_t)g.hot_off + rc->hot_words : (size_t)g.cold_off + rc->cold_words;
+            if (rc->pool_words) img_write(r, (uint32_t)pool_at, R.pool, (size_t)rc->pool_words * 8);
             for (uint32_t k = 0; k < rc->nsite; k++) {
                 ImgSite s;
                 memcpy(&s, sites + (size_t)k * 32, sizeof s);
@@ -939,7 +1164,7 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
                    rel list's branch when it crosses the parts, the plan's own word when it does
                    not (the plan's is the pre-patch placeholder, and the image's is whatever chain
                    the recording boot had made). The chain pass below writes the chained form. */
-                const HvTransCacheRel *rel = (const HvTransCacheRel *)(sites + (size_t)rc->nsite * 32);
+                const unsigned char *rel = sites + (size_t)rc->nsite * 32;
                 uint32_t placed = rel_placed(&g, rel, rc->nrel, !flat && s.cold, s.at, word);
                 if (getenv("HV_JIT_IMAGE_DEBUG"))
                     fprintf(stderr, "jit image: site write: block hot %u cold %u: site %u slot %x at %u cold %u -> word %u = %08x (cond %08x at %u)\n",
@@ -985,6 +1210,7 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
             m->nblocks++;
             m->stats.translations++;
             m->stats.image_blocks++;
+            npublished++;
             m->stats.image_words += rc->hot_words + rc->cold_words + rc->pool_words * 2;
             dst->next = m->hash[hh];
             if (dst->next) dst->next->hash_prev = (uint32_t)(dst - m->blocks) + 1;
@@ -1005,6 +1231,9 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
                 m->slot_xnext[slot] = 0;
                 m->slot_xprev[slot] = 0;
                 m->slot_tseg[slot] = 0;
+                m->slot_site[slot] = hv_slot_enc(m, (flat || !s.cold ? r->base + g.hot_off : r->base + g.cold_off) + s.at);
+                m->slot_stub[slot] = hv_slot_enc(m, (flat || !s.stub_cold ? r->base + g.hot_off : r->base + g.cold_off) + s.stub);
+                m->slot_cond[slot] = s.has_cond ? hv_slot_enc(m, r->base + g.hot_off + s.cond_at) : 0u;
                 if ((target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != (va2 & ~((1ull << HV_TLB_PAGE_BITS) - 1))) {
                     uint64_t xa = hv_translate_cross_addend(m, rc->flags, target);
                     m->slot_xa[slot] = xa ? xa : 1u; /* 1: no addend known; chain() takes it as none */
@@ -1033,7 +1262,7 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
                                            4ull * (ninsns ? ninsns : 1)),
                               __ATOMIC_SEQ_CST);
         }
-        nopublish = nrec - nbad - nslotless - m->stats.image_blocks;
+        size_t nopublish = nrestore - npublished - nslotless;
         /* The chains: same-page exits to blocks that are here now, and the page units' links, as
            placement chains them. A site whose target is not here keeps its pre-patch word (the
            stub, or the unit link's fallback), which is where an unchained exit already goes. */
@@ -1133,13 +1362,20 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
         size_t ring_ext = r->wrapped ? (size_t)r->seg_words * r->nseg : r->used;
         if (ring_ext) hv_jit_finish(r, r->base, ring_ext);
         if (r->pin_used) hv_jit_finish(r, r->base + hv_jit_ring_words(r), r->pin_used);
+        int kept = 0;
+        if (pending)
+            kept = img_user_ctx_build(m, map, len, recs, nrec, slides, whys, &img, shift_by, (size_t)data_len);
+        if (kept > 0) { map = NULL; recs = NULL; } /* the pending context owns them now */
+        size_t nkept = kept > 0 ? (size_t)kept : 0;
+        size_t nstale = nrec - nrestore - nkept;
         uint64_t dt = mach_absolute_time() - t0;
         fprintf(stderr,
-                "hengevm: jit image: restored %llu blocks (%zu left to their plans: %llu stale, %llu without slots, "
-                "%llu without a record) in %.1f ms; the ring resumes at %llu words\n",
-                (unsigned long long)m->stats.image_blocks,
-                nrec - (size_t)m->stats.image_blocks,
-                (unsigned long long)nbad, (unsigned long long)nslotless, (unsigned long long)nopublish,
+                "hengevm: jit image: restored %llu blocks (%zu left to their plans: %zu stale, %zu without slots, "
+                "%zu without a record; %zu app records kept for their mappings) in %.1f ms; the ring resumes at %llu words\n",
+                (unsigned long long)npublished,
+                nstale + nslotless + nopublish,
+                nstale, nslotless, nopublish,
+                nkept,
                 (double)dt / 24.0 / 1000.0, (unsigned long long)r->used);
         failed = 0;
         break;
@@ -1154,6 +1390,349 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
     free(slides);
     free(order);
     free(pas);
-    munmap(map, len);
+    free(whys);
+    if (map) munmap(map, len);
     return failed ? -1 : 0;
 }
+
+/* -- Restore one app block when its bytes are looked up -- */
+
+static int img_user_off_lost(const ImgUserCtx *ctx, HvMachine *m, uint32_t g_off) {
+    const HvJitRegion *r = &m->jit;
+    if ((size_t)g_off >= ctx->ring_words)
+        return (size_t)g_off >= ctx->ring_words + ctx->pin_words;
+    if (!r->seg_words) return 0;
+    uint32_t seg = g_off / (uint32_t)r->seg_words;
+    if (seg >= r->nseg) return 1;
+    return __atomic_load_n(&r->seg_epoch[seg], __ATOMIC_RELAXED) != ctx->epoch[seg];
+}
+
+/* The shape checks restore_check_real makes for a record's own words and sites, without the
+   page walk and hash (the lookup already has the bytes). Also rebuilds R.pool for writing. */
+static int img_shape_ok(HvMachine *m, const ImgRec *rc, const unsigned char *blob, size_t img_usable,
+                        size_t img_ring, uint64_t slide, uint64_t from_pa, uint64_t to_pa) {
+    uint32_t ninsns = (rc->misc >> 8) & 0xffu;
+    int flat = (rc->misc >> 16) & 1u;
+    if (!ninsns || ninsns > HV_MAX_BLOCK_INSNS) return 0;
+    if (rc->hot_words > HV_TRANS_CACHE_MAX_WORDS || rc->cold_words > HV_TRANS_CACHE_MAX_WORDS ||
+        rc->pool_words > HV_TRANS_CACHE_MAX_POOL || rc->nsite > HV_TRANS_CACHE_MAX_SITES ||
+        rc->nrel > HV_TRANS_CACHE_MAX_RELS)
+        return 0;
+    if (flat ? !rc->hot_words : rc->cold_off == ~0u) return 0;
+    size_t pool_len = (size_t)rc->pool_words * 2;
+    if (img_part_range_bad((size_t)rc->hot_off, (size_t)rc->hot_words + (flat ? pool_len : 0),
+                           img_ring, img_usable))
+        return 0;
+    if (!flat && (rc->cold_off == ~0u ||
+                  img_part_range_bad((size_t)rc->cold_off, (size_t)rc->cold_words + pool_len,
+                                     img_ring, img_usable)))
+        return 0;
+    size_t tramp_words = hv_chunk_tramp_count();
+    if (rc->tramp_off != ~0u) {
+        if (img_part_range_bad((size_t)rc->tramp_off, tramp_words, img_ring, img_usable)) return 0;
+        size_t tend = (size_t)rc->tramp_off + tramp_words;
+        if (tend > (size_t)rc->hot_off &&
+            (rc->cold_off == ~0u || tend > (size_t)rc->cold_off))
+            return 0;
+    }
+    size_t pool_at = flat ? (size_t)rc->hot_off + rc->hot_words : (size_t)rc->cold_off + rc->cold_words;
+    if (rc->pool_words && (pool_at & 1u)) return 0;
+    if (restore_pool(m, BLOB_VALS(rc, blob), BLOB_KINDS(rc, blob), rc->pool_words, slide, from_pa, to_pa) != 0)
+        return 0;
+    const unsigned char *sites = BLOB_SITES(rc, blob);
+    for (uint32_t k = 0; k < rc->nsite; k++) {
+        ImgSite s;
+        memcpy(&s, sites + (size_t)k * 32, sizeof s);
+        uint32_t word = get_u32(sites + (size_t)k * 32 + 24), cond = get_u32(sites + (size_t)k * 32 + 28);
+        uint32_t code_words = (flat || !s.cold) ? rc->hot_words : rc->cold_words;
+        uint32_t stub_words = (flat || !s.stub_cold) ? rc->hot_words : rc->cold_words;
+        if (s.slot == HV_TC_SITE_UNIT) {
+            if (s.at >= code_words || !hv_site_is_branch(&word)) return 0;
+            continue;
+        }
+        int bad = s.at >= code_words || stub_words < 3u || s.stub > stub_words - 3u ||
+                  (s.has_cond && s.cond_at >= rc->hot_words);
+        if (!bad) bad = !hv_site_is_branch(&word);
+        uint32_t cand = cond;
+        if (!bad && s.has_cond) bad = !hv_branch_retarget(&cand, 0);
+        if (bad) return 0;
+    }
+    return 1;
+}
+
+static void img_release_slots(HvMachine *m, const uint32_t *slots, uint32_t n) {
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t idx = slots[k];
+        if (idx == ~0u || idx >= m->max_slots) continue;
+        __atomic_fetch_or(&m->free_bits[idx >> 6], UINT64_C(1) << (idx & 63), __ATOMIC_RELEASE);
+        __atomic_fetch_add(&m->nslot_free, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void img_patch_live(HvJitRegion *r, uint32_t off, uint32_t word) {
+    uint32_t *p = r->base + off;
+    hv_jit_write(r, p, &word, 4);
+    hv_jit_finish_branch(r, p);
+}
+
+int hv_jit_image_user_restore(HvMachine *m, HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags,
+                              uint32_t gen, HvRam *ram, const uint32_t *code, uint32_t avail,
+                              uint8_t maker, HvBlock **out) {
+    if (out) *out = NULL;
+    if (!m || !cpu || !ram || !code || !avail || (flags & HV_BLOCK_EL1)) return 0;
+    HvJitRegion *r = &m->jit;
+    const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
+    uint32_t fp = hv_trans_cache_code_fp(code, avail);
+    uint64_t key = img_content_key(va, flags, fp);
+    hv_tr_lock(m, HV_TR_IMAGE);
+    ImgUserCtx *ctx = m->image_user;
+    int ret = 0;
+    if (!ctx || !ctx->pending_count) {
+        hv_tr_unlock(m);
+        return 0;
+    }
+    if (__atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST) == ctx->jit_gen &&
+        r->seg_words == ctx->seg_words && r->nseg == ctx->nseg &&
+        hv_jit_ring_words(r) == ctx->ring_words && hv_jit_pin_words(r) == ctx->pin_words) {
+        uint32_t head = ctx->head[key & (ctx->head_size - 1)];
+        for (uint32_t walk = 0; walk < 128 && head; walk++) {
+            uint32_t i = head - 1;
+            head = ctx->next[i];
+            if (!ctx->pending[i]) continue;
+            ImgRec *rc = &ctx->recs[i];
+            if (rc->flags != flags) continue;
+            if ((rc->va & page_mask) != (va & page_mask)) continue;
+            uint32_t ninsns = (rc->misc >> 8) & 0xffu;
+            if (!ninsns || ninsns > avail || ninsns > HV_MAX_BLOCK_INSNS) {
+                ctx->pending[i] = 0;
+                ctx->pending_count--;
+                continue;
+            }
+            if (hv_trans_cache_hash(code, (size_t)ninsns * 4) != rc->hash) continue;
+            const unsigned char *blob = ctx->map + IMG_HEAD + rc->data_off;
+            size_t blob_len = (size_t)rc->hot_words * 4 + (size_t)rc->cold_words * 4 +
+                              (size_t)rc->pool_words * 9 + (size_t)rc->nsite * 32 + (size_t)rc->nrel * 6;
+            if ((size_t)rc->data_off > ctx->data_len || blob_len > ctx->data_len - rc->data_off) {
+                ctx->pending[i] = 0;
+                ctx->pending_count--;
+                continue;
+            }
+            ImgRec g = *rc;
+            if (rc->hot_off >= ctx->img_ring) g.hot_off = rc->hot_off + ctx->shift_by;
+            if (rc->cold_off != ~0u && rc->cold_off >= ctx->img_ring) g.cold_off = rc->cold_off + ctx->shift_by;
+            if (rc->tramp_off != ~0u && rc->tramp_off >= ctx->img_ring) g.tramp_off = rc->tramp_off + ctx->shift_by;
+            int flat = (rc->misc >> 16) & 1u;
+            size_t usable = ctx->ring_words + ctx->pin_words;
+            int lost = img_user_off_lost(ctx, m, g.hot_off);
+            if (!flat && (rc->cold_words || rc->pool_words) && !lost) lost = img_user_off_lost(ctx, m, g.cold_off);
+            if (!lost && g.tramp_off != ~0u) lost = img_user_off_lost(ctx, m, g.tramp_off);
+            size_t pool_at = flat ? (size_t)g.hot_off + rc->hot_words : (size_t)g.cold_off + rc->cold_words;
+            if (!lost && ((size_t)g.hot_off > usable || rc->hot_words > usable - g.hot_off)) lost = 1;
+            if (!lost && !flat && rc->cold_words &&
+                ((size_t)g.cold_off > usable || rc->cold_words > usable - g.cold_off))
+                lost = 1;
+            if (!lost && rc->pool_words &&
+                ((size_t)pool_at > usable || (size_t)rc->pool_words * 2 > usable - pool_at))
+                lost = 1;
+            if (!lost && g.tramp_off != ~0u &&
+                ((size_t)g.tramp_off > usable || hv_chunk_tramp_count() > usable - g.tramp_off))
+                lost = 1;
+            if (lost) {
+                ctx->pending[i] = 0;
+                ctx->pending_count--;
+                continue;
+            }
+            uint64_t slide = va - rc->va;
+            if (!img_shape_ok(m, rc, blob, ctx->img_usable, ctx->img_ring, slide, rc->pa, pa)) {
+                ctx->pending[i] = 0;
+                ctx->pending_count--;
+                continue;
+            }
+            uint32_t hh = hv_block_hash(va, pa, flags);
+            HvBlock *existing = hv_block_find(m, hh, va, pa, flags, gen);
+            if (existing) {
+                ctx->pending[i] = 0;
+                ctx->pending_count--;
+                if (out) *out = existing;
+                ret = 1;
+                break;
+            }
+            uint32_t seg = hv_jit_seg_of(m, r->base + g.hot_off);
+            uint32_t tc = m->seg_chunk_tail[seg];
+            if ((tc == ~0u || m->chunk_len[tc] >= m->block_chunk) && m->free_chunk_head == ~0u)
+                break; /* no block record room now: leave it pending, replay as before */
+            const unsigned char *sites = BLOB_SITES(rc, blob);
+            uint32_t slots[HV_TRANS_CACHE_MAX_SITES];
+            int noslot = 0;
+            uint32_t nslots = 0;
+            for (uint32_t k = 0; k < rc->nsite; k++) {
+                ImgSite s;
+                memcpy(&s, sites + (size_t)k * 32, sizeof s);
+                if (s.slot == HV_TC_SITE_UNIT) {
+                    slots[k] = ~0u;
+                    continue;
+                }
+                uint32_t slot = hv_translate_take_slot(m);
+                if (slot == ~0u) {
+                    noslot = 1;
+                    nslots = k;
+                    break;
+                }
+                slots[k] = slot;
+                nslots = k + 1;
+            }
+            if (noslot) {
+                img_release_slots(m, slots, nslots);
+                break;
+            }
+            HvBlock *dst = hv_alloc_block_in_seg(m, seg);
+            if (!dst) {
+                img_release_slots(m, slots, rc->nsite);
+                break;
+            }
+            hv_jit_write_open(r);
+            img_write(r, g.hot_off, blob, (size_t)rc->hot_words * 4);
+            if (rc->cold_words)
+                img_write(r, g.cold_off, blob + (size_t)rc->hot_words * 4, (size_t)rc->cold_words * 4);
+            const unsigned char *rel = sites + (size_t)rc->nsite * 32;
+            for (uint32_t k = 0; k < rc->nrel; k++) {
+                HvTransCacheRel rr = img_rel_get(rel, k);
+                if (rr.from_cold != 2 || rr.at >= rc->pool_words) continue; /* REL_POOL_PATCH */
+                R.pool[rr.at] = (R.pool[rr.at] & ~0xffffffffull) | (uint64_t)(g.hot_off + rr.target);
+            }
+            if (rc->pool_words) img_write(r, (uint32_t)pool_at, R.pool, (size_t)rc->pool_words * 8);
+            for (uint32_t k = 0; k < rc->nsite; k++) {
+                ImgSite s;
+                memcpy(&s, sites + (size_t)k * 32, sizeof s);
+                uint32_t word = get_u32(sites + (size_t)k * 32 + 24), cond = get_u32(sites + (size_t)k * 32 + 28);
+                uint32_t dest = (!flat && s.cold ? g.cold_off : g.hot_off) + s.at;
+                uint32_t placed = rel_placed(&g, rel, rc->nrel, !flat && s.cold, s.at, word);
+                img_write(r, dest, &placed, 4);
+                if (s.has_cond) {
+                    uint32_t cplaced = rel_placed(&g, rel, rc->nrel, 0, s.cond_at, cond);
+                    img_write(r, g.hot_off + s.cond_at, &cplaced, 4);
+                }
+                if (s.slot != HV_TC_SITE_UNIT) {
+                    uint32_t slot = slots[k];
+                    img_write(r, (!flat && s.stub_cold ? g.cold_off : g.hot_off) + s.stub + 2, &slot, 4);
+                }
+            }
+            hv_jit_write_close(r);
+            hv_jit_finish2(r, r->base + g.hot_off, rc->hot_words,
+                           (!flat && rc->cold_words) ? r->base + g.cold_off : NULL, rc->cold_words);
+            uint64_t sum = 0;
+            if (hv_knob[HV_K_REVIVE]) {
+                for (uint32_t k = 0; k < ninsns; k++) sum = (sum ^ code[k]) * UINT64_C(0x100000001b3);
+                sum = sum ? sum : 1;
+            }
+            *dst = (HvBlock){ .va = va, .pa = pa, .code = r->base + g.hot_off, .ram = ram,
+                              .gen = gen, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST),
+                              .flags = (uint16_t)rc->flags, .ninsns = (uint8_t)ninsns, .maker = maker,
+                              .sum_lo = (uint32_t)sum, .sum_hi = (uint32_t)(sum >> 32) };
+            m->block_cold[dst - m->blocks] = flat ? ~0u : g.cold_off;
+            hv_seg_space_note(m, dst->code, hv_space_key(cpu));
+            for (uint32_t k = 0; k < rc->nsite; k++) {
+                ImgSite s;
+                memcpy(&s, sites + (size_t)k * 32, sizeof s);
+                if (s.slot == HV_TC_SITE_UNIT) continue;
+                uint32_t slot = slots[k];
+                uint64_t target = s.target + slide;
+                m->slots[slot] = 0;
+                hv_slot_target_set(m, slot, target);
+                m->slot_xa[slot] = 0;
+                m->slot_xpa[slot] = 0;
+                m->slot_xnext[slot] = 0;
+                m->slot_xprev[slot] = 0;
+                m->slot_tseg[slot] = 0;
+                m->slot_site[slot] = hv_slot_enc(m, (!flat && s.cold ? r->base + g.cold_off : r->base + g.hot_off) + s.at);
+                m->slot_stub[slot] = hv_slot_enc(m, (!flat && s.stub_cold ? r->base + g.cold_off : r->base + g.hot_off) + s.stub);
+                m->slot_cond[slot] = s.has_cond ? hv_slot_enc(m, r->base + g.hot_off + s.cond_at) : 0u;
+                if ((target & ~page_mask) != (va & ~page_mask)) {
+                    uint64_t xa = hv_translate_cross_addend(m, rc->flags, target);
+                    m->slot_xa[slot] = xa ? xa : 1u;
+                }
+                uint32_t cap = m->seg_slots_cap[seg];
+                if (m->seg_slots_len[seg] + 1 > cap) {
+                    uint32_t want = cap ? cap * 2u : 4096u;
+                    uint32_t *arr = realloc(m->seg_slots[seg], (size_t)want * sizeof *arr);
+                    if (!arr) continue;
+                    m->seg_slots[seg] = arr;
+                    m->seg_slots_cap[seg] = want;
+                }
+                m->seg_slots[seg][m->seg_slots_len[seg]++] = slot;
+            }
+            m->nblocks++;
+            m->stats.translations++;
+            m->stats.image_blocks++;
+            m->stats.image_words += (uint64_t)rc->hot_words + rc->cold_words + (uint64_t)rc->pool_words * 2;
+            dst->next = m->hash[hh];
+            if (dst->next) dst->next->hash_prev = (uint32_t)(dst - m->blocks) + 1;
+            __atomic_store_n(&m->hash[hh], dst, __ATOMIC_RELEASE);
+            int src_pinned = hv_jit_seg_of(m, dst->code) == HV_JIT_PIN_SEG;
+            for (uint32_t k = 0; k < rc->nsite; k++) {
+                ImgSite s;
+                memcpy(&s, sites + (size_t)k * 32, sizeof s);
+                uint64_t t = s.target + slide;
+                uint32_t at = (!flat && s.cold ? g.cold_off : g.hot_off) + s.at;
+                uint32_t *word = r->base + at;
+                if (s.slot == HV_TC_SITE_UNIT) {
+                    uint64_t tpa = (pa & ~page_mask) | (t & page_mask);
+                    HvBlock *tb = hv_block_find(m, hv_block_hash(t, tpa, rc->flags), t, tpa, rc->flags, dst->gen);
+                    if (!tb || !tb->code) continue;
+                    if (hv_jit_seg_of(m, tb->code) != hv_jit_seg_of(m, word)) {
+                        m->stats.unit_links_skipped++;
+                        continue;
+                    }
+                    int64_t off = tb->code - word;
+                    if (off < -(1 << 25) || off >= (1 << 25)) continue;
+                    img_patch_live(r, at, 0x14000000u | (uint32_t)(off & 0x3ffffff));
+                    m->stats.unit_links++;
+                    continue;
+                }
+                uint32_t slot = slots[k];
+                if (m->slot_xa[slot] || s.flags != dst->flags || t == m->stop_pc || t == m->stop_pc2)
+                    continue;
+                const uint32_t *tcode = NULL;
+                if (t == va) tcode = dst->code;
+                else {
+                    uint64_t tpa = (pa & ~page_mask) | (t & page_mask);
+                    HvBlock *tb = hv_block_find(m, hv_block_hash(t, tpa, rc->flags), t, tpa, rc->flags, dst->gen);
+                    if (tb && (tb->maker & 0x7fu) == (dst->maker & 0x7fu) && tb->ram &&
+                        __atomic_load_n(&tb->ram->page_gen[hv_block_pg(tb)], __ATOMIC_SEQ_CST) == tb->gen)
+                        tcode = tb->code;
+                    if (tcode && src_pinned && hv_jit_seg_of(m, tcode) != HV_JIT_PIN_SEG) tcode = NULL;
+                }
+                if (!tcode) continue;
+                if (hv_evict_chain_refused(m, hv_jit_seg_of(m, tcode))) continue;
+                m->slots[slot] = hv_slot_enc(m, tcode);
+                uint32_t tseg = hv_jit_seg_of(m, tcode);
+                int may_patch = tseg == HV_JIT_PIN_SEG || hv_jit_seg_of(m, word) == tseg;
+                int patched = 0;
+                int64_t off = tcode - word;
+                if (may_patch && off >= -(1 << 25) && off < (1 << 25)) {
+                    img_patch_live(r, at, 0x14000000u | (uint32_t)(off & 0x3ffffff));
+                    m->stats.chained_early++;
+                    patched = 1;
+                }
+                if (may_patch && s.has_cond) {
+                    uint32_t *condp = r->base + g.hot_off + s.cond_at;
+                    uint32_t insn = *condp;
+                    if (hv_branch_retarget(&insn, tcode - condp)) {
+                        img_patch_live(r, g.hot_off + s.cond_at, insn);
+                        m->stats.chained_early++;
+                    }
+                }
+                hv_slot_target_insert(m, tseg, hv_jit_seg_of(m, dst->code), slot, patched);
+            }
+            ctx->pending[i] = 0;
+            ctx->pending_count--;
+            if (out) *out = dst;
+            ret = 1;
+            break;
+        }
+    }
+    if (ctx->pending_count == 0) hv_jit_image_free(m); /* all records placed: release the mapping and table */
+    hv_tr_unlock(m);
+    return ret;
+}
+

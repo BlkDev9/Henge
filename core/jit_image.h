@@ -6,6 +6,8 @@
 
 struct HvMachine;
 struct HvCpu; /* in the prototypes, not prototype scope: a tag first seen there is another type than cpu.h's */
+struct HvRam;
+struct HvBlock;
 
 /* The placed-code image: what the translation cache's plans only describe.
 
@@ -26,6 +28,11 @@ struct HvCpu; /* in the prototypes, not prototype scope: a tag first seen there 
    early chains and the page units' links (re-chained here, where placement chains them at
    placement). A block whose page no longer holds the bytes it was made from, whose mapping has
    no anchor this boot, or that finds no slot for an exit is left out; its plan replays as before.
+   User records with no mapping yet (an app starts after the boot restore) stay pending in the
+   retained file, indexed by in-page offset, flags and first-words fingerprint; the first lookup of
+   a block with those bytes restores that record's native words at its original offset, instead of
+   replaying the plan. A pending record from a ring segment evicted before its app starts is left
+   to its plan; a full flush (jit_gen change) ends the retained image the same way.
 
    Capture walks the live blocks out of the hash in batches under the translation lock (the same
    lock chain() and the evictions hold, so the words copied are the words that stay), reads each
@@ -46,7 +53,8 @@ struct HvCpu; /* in the prototypes, not prototype scope: a tag first seen there 
    HV_JIT_IMAGE_MB (512). */
 
 #define HV_JIT_IMAGE_MAGIC   0x494a4748u /* "HGJI" */
-#define HV_JIT_IMAGE_VERSION 2u /* 2: the chunk trampoline grew (HV_OUTLINE's loaders) and the emitted words changed */
+#define HV_JIT_IMAGE_VERSION 3u /* 3: record bytes 84..87 carry the first-words fingerprint for user lookup;
+                                   2: the chunk trampoline grew (HV_OUTLINE's loaders) and the emitted words changed */
 
 /* Write the image beside the translation cache at `path` (as `<path>.jit`). Called after the
    cache's own dump; safe while the guest runs. Returns 0 when a file was written. */
@@ -64,15 +72,31 @@ int hv_jit_image_restore(struct HvMachine *m, struct HvCpu *cpu, const char *pat
 void hv_jit_image_ask(struct HvMachine *m);
 
 /* Ask again for the user blocks: posted once, when the dyld shared cache's anchor is published
-   (core/anchor.c) after the first restore has run. Their records were refused there for want of
-   it -- the check needs the mapping's anchor, and at the text anchor's flush no user mapping is
-   anchored yet. The next stop-the-world flush runs the image once more; the records whose
-   mapping sits at the address it was recorded under go back too. */
+   (core/anchor.c) after the first restore has run. At the text anchor's flush no user mapping is
+   anchored yet, so every user record was refused there; this one runs the image again at the next
+   stop-the-world flush, and the records whose mapping sits at the address it was recorded under go
+   back too. Other user mappings' records stay pending in the image and are restored lazily when
+   their block is first looked up (hv_jit_image_user_restore below); a shared cache that publishes
+   twice (the same base) is one ask. */
 void hv_jit_image_user_anchor(struct HvMachine *m);
 
 /* stop_the_world's hook, after hv_flush_blocks with the translation lock held: when the anchor
    has been found and the ask is pending, restore the image. Returns 1 when it ran. `cpu` is the
    flushing CPU, whose tables the walk uses. */
 int hv_jit_image_due_stw(struct HvMachine *m, struct HvCpu *cpu);
+
+/* Restore one app block from the image when its page is about to be translated. User records the
+   boot passes left unmapped (an app is not running yet) stay pending with their placed words at
+   the offsets the image gave them; the first lookup for a block with the same bytes restores that
+   record in place, under the translation lock, instead of replaying its plan. Called from
+   lookup() after the page is marked as code and before translation. Returns 1 and *out the
+   published block when one matched, 0 to translate or replay as before. */
+int hv_jit_image_user_restore(struct HvMachine *m, struct HvCpu *cpu, uint64_t va, uint64_t pa,
+                              uint32_t flags, uint32_t gen, struct HvRam *ram,
+                              const uint32_t *code, uint32_t avail, uint8_t maker,
+                              struct HvBlock **out);
+
+/* Release what a retained user image holds (the pending records and their mapping). */
+void hv_jit_image_free(struct HvMachine *m);
 
 #endif /* HENGEVM_JIT_IMAGE_H */

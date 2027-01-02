@@ -1300,8 +1300,6 @@ static void reset(HvXhci *x) {
     x->tb_rhead = x->tb_rtail = 0;
     x->tb_touch_rhead = x->tb_touch_rtail = 0;
     x->tb_delivered = 0;
-    for (int p = 0; p < HV_XHCI_PORTS; p++)
-        x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 || p == 3 || p == 4 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     x->ts_rhead = x->ts_rtail = x->ts_reqs = 0;
     x->ts_delivered = 0;
     x->ts_deadline_ns = 0;
@@ -1313,7 +1311,8 @@ static void reset(HvXhci *x) {
     memset(x->ts_device_state, 0, sizeof x->ts_device_state); x->ts_device_state[0] = 1;
     for (int p = 0; p < HV_XHCI_PORTS; p++)
         x->portsc[p] = (p == 3 && !x->ts_connected) || (p == 4 && !x->tb_connected) ? PORT_PP :
-            PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
+            PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 || p == 3 || p == 4 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT |
+                7u << PORT_PLS_SHIFT;
     update_irq(x);
 }
 
@@ -1327,7 +1326,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         if (n++ < 60) fprintf(stderr, "xhci: read +%llx (%u)\n", (unsigned long long)off, size);
     }
     if (off < CAPLENGTH) {
-        const uint32_t cap[8] = {
+        const uint32_t cap[16] = {
             CAPLENGTH | 0x0100u << 16,                           /* CAPLENGTH, HCIVERSION 1.0 */
             HV_XHCI_SLOTS | (uint32_t)HV_XHCI_INTRS << 8 | (uint32_t)(x->ts_enabled || x->tb_enabled ? 5 : 3) << 24, /* slots, interrupters, ports */
             1u << 4,                                             /* ERST max 2 segments */
@@ -1336,10 +1335,11 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
             DB,
             RT,
             0,
+            0, 0, 0, 0, 0, 0, 0, 0,
         };
         uint32_t i = (uint32_t)off / 4;
         v = cap[i];
-        if (size == 8 && i + 1 < 8) v |= (uint64_t)cap[i + 1] << 32;
+        if (size == 8 && i + 1 < 16) v |= (uint64_t)cap[i + 1] << 32;
         v >>= 8 * (off & 3);
     } else if (off >= XECP && off < XECP + 16) { /* Supported Protocol: USB 2.0 on every port */
         const uint32_t ext[4] = {2u | 0x0200u << 16, 0x20425355, 1u | (uint32_t)(x->ts_enabled || x->tb_enabled ? 5 : 3) << 8, 0};

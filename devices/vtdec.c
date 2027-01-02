@@ -411,27 +411,12 @@ static void handle_message(HvVtdec *d, HvVirtqElem *e, int q, const uint8_t *msg
     d->elem = NULL;
 }
 
-/* How many bytes of a message come after its header atom: what a fragment contributes to the
-   joined message (each fragment's own header is dropped, the last one's kept). */
-static uint32_t after_header(const uint8_t *b, uint32_t len) {
-    uint32_t at = 0;
-    while (len - at >= 8) {
-        uint32_t size = b[at] << 24 | b[at + 1] << 16 | b[at + 2] << 8 | b[at + 3];
-        if (size < 8 || size > len - at) return 0;
-        if (!memcmp(b + at + 4, "vtpv", 4)) {
-            if (size < VT_HEADER_SIZE) return 0;
-            return VT_HEADER_SIZE; /* the header: what follows it is the fragment's parameters */
-        }
-        at += size;
-    }
-    return 0;
-}
-
 /* A message, or a fragment of one: the fragments are joined (the guest splits a sample buffer),
-   and only the whole one is answered. The joined message is the last fragment as it came (its
-   header carries the reply identifier the guest waits on), then every earlier fragment's
-   parameters in order, so the whole reads as one message with all of them. A fragment's element
-   is completed at once with no error, as its own dequeue expects. */
+   and only the whole one is answered. The joined message is the last fragment's header and
+   leading atoms, then every earlier fragment's parameters in order, then the last fragment's
+   own parameters: the header carries the reply identifier the guest waits on, and the
+   parameters read in the order they were sent. A fragment's element is completed at once with
+   no error, as its own dequeue expects. */
 static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
     HvVirtio *v = &d->vio;
     /* A message is held whole in the element's readable segments: a frame's sample buffer
@@ -459,7 +444,7 @@ static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
         return;
     }
     int more = (m.flags & VT_FLAG_MORE_FRAGMENTS) != 0;
-    uint32_t skip = after_header(head, len);
+    uint32_t skip = (uint32_t)(m.p - head); /* parameters begin after this fragment's leading atoms and header */
     int partial = d->frag_len != 0;
     if (more) {
         uint32_t add = skip && skip <= len ? len - skip : 0;
@@ -491,12 +476,14 @@ static void handle_request(HvVtdec *d, HvVirtqElem *e, int q, int log) {
         return;
     }
     if (partial) {
-        /* the last fragment ends the message: its own bytes, then what was kept of the rest */
+        /* the last fragment ends the message: its leading atoms and header, then the parameters
+           kept from the earlier fragments, then this fragment's own parameters */
         uint32_t whole = len + d->frag_len;
         uint8_t *buf = malloc(whole);
         if (buf) {
-            memcpy(buf, head, len);
-            memcpy(buf + len, d->frag, d->frag_len);
+            memcpy(buf, head, skip);
+            memcpy(buf + skip, d->frag, d->frag_len);
+            memcpy(buf + skip + d->frag_len, head + skip, len - skip);
             if (log) fprintf(stderr, "vtdec: q%d: last fragment of %u bytes: a message of %u\n", q, len, whole);
             handle_message(d, e, q, buf, whole, log);
             free(buf);

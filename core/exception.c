@@ -29,7 +29,7 @@ void hv_sp_switch(HvCpu *cpu, uint32_t el, uint32_t spsel) {
 }
 
 static void set_extra(HvCpu *cpu, uint64_t extra) {
-    /* PAN selects a different TLB table (hv_tlb_table), so nothing to flush. */
+    /* PAN/UAO select a different TLB table (hv_tlb_table), so nothing to flush. */
     cpu->pstate_extra = extra;
 }
 

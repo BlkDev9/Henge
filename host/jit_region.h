@@ -112,7 +112,8 @@ void hv_jit_reset(HvJitRegion *region);
 /* Use the region (as limited) as a ring of nseg segments, or not (nseg < 2, or segments too small to be worth it).
    Only while it is empty: right after hv_jit_reset. */
 void hv_jit_ring(HvJitRegion *region, uint32_t nseg);
-/* The segment count a region gets when the knob does not say: segments of about 64 MiB (at least 8). */
+/* The segment count a region gets when the knob does not say: segments of about 8 MiB, capped at the ring's
+   64 slots and floored at 8 for small test regions. */
 uint32_t hv_jit_default_segs(const HvJitRegion *region);
 /* The ring is full: take back a segment kept and return its index: the least recently used of them (the oldest
    if all have been used alike), and when that is not the oldest, the slot of the one taken back and the oldest

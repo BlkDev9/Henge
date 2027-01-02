@@ -41,6 +41,7 @@ static int unit_running;
 static unsigned cur_channels, cur_format, cur_rate;
 
 static _Atomic(HvVirtioSnd *) live;  /* the device callbacks may pull from (0: detached) */
+static _Atomic unsigned live_gen;    /* attach/detach generation: stale queued work does not touch a later device */
 static _Atomic int in_render;        /* render callbacks running now */
 static pthread_mutex_t live_mu = PTHREAD_MUTEX_INITIALIZER; /* for clearing backend.start of the live device only */
 static _Atomic uint64_t starts_asked, starts_done;
@@ -70,10 +71,10 @@ static dispatch_queue_t audio_queue(void) {
     return q;
 }
 
-/* Back to the clock, if d is still the device attached. */
-static void use_the_clock(HvVirtioSnd *d) {
+/* Back to the clock, if d is still the attached device of this attachment generation. */
+static void use_the_clock(HvVirtioSnd *d, unsigned gen) {
     pthread_mutex_lock(&live_mu);
-    if (atomic_load(&live) == d) {
+    if (atomic_load(&live) == d && atomic_load(&live_gen) == gen) {
         atomic_store(&gave_up, 1);
         __atomic_store_n(&d->backend.start, NULL, __ATOMIC_RELEASE);
     }
@@ -134,6 +135,7 @@ static int start_now(unsigned channels, unsigned format, unsigned rate_hz) {
 /* On a guest CPU: queued, so it never waits on the audio server. */
 static int start(void *opaque, unsigned channels, unsigned format, unsigned rate_hz) {
     HvVirtioSnd *d = opaque;
+    unsigned gen = atomic_load(&live_gen);
     uint64_t n = atomic_fetch_add(&starts_asked, 1) + 1;
     dispatch_async(audio_queue(), ^{
         int r = atomic_load(&gave_up) ? -1 : start_now(channels, format, rate_hz);
@@ -143,12 +145,12 @@ static int start(void *opaque, unsigned channels, unsigned format, unsigned rate
             r = -1;
         }
         atomic_store(&starts_done, n);
-        if (r != 0) use_the_clock(d);
+        if (r != 0) use_the_clock(d, gen);
     });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)START_PATIENCE_NS), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (atomic_load(&starts_done) < n) {
             fprintf(stderr, "hengevm: sound: the host's audio did not start within three seconds; the guest's sound plays silently\n");
-            use_the_clock(d);
+            use_the_clock(d, gen);
         }
     });
     return 0;
@@ -164,6 +166,7 @@ static void stop(void *opaque) {
 
 void hv_audio_attach(HvVirtioSnd *d) {
     pthread_mutex_lock(&live_mu);
+    atomic_fetch_add(&live_gen, 1);
     atomic_store(&gave_up, 0);
     d->backend = (HvVirtioSndBackend){start, stop, d};
     atomic_store(&live, d);
@@ -176,6 +179,7 @@ void hv_audio_attach(HvVirtioSnd *d) {
 void hv_audio_detach(void) {
     pthread_mutex_lock(&live_mu);
     atomic_store(&live, NULL);
+    atomic_fetch_add(&live_gen, 1);
     pthread_mutex_unlock(&live_mu);
     while (atomic_load(&in_render)) sched_yield(); /* a callback that read `live` before: a few microseconds */
     if (atomic_load(&unit_made) || atomic_load(&starts_done) != atomic_load(&starts_asked))

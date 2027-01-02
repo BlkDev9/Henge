@@ -217,8 +217,8 @@ typedef struct HvCpu {
        reaches with one ADD #imm, LSL #12 (the constants the emitter builds must stay below
        16 MB). */
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES] __attribute__((aligned(4096)));
-    /* [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
-       so toggling PAN (the kernel does it around every user copy) flushes nothing.
+    /* [0] EL0 and unprivileged accesses, [1] EL1 (and EL1 with UAO),
+       [2] EL1 with PSTATE.PAN set and UAO clear, so toggling PAN flushes nothing.
        Table-major unless HV_TLBT=0: the three tables sit at 0, 2 MB and 4 MB, and
        the base is 4 KB aligned so the translated pointer adds its table offset with
        one ADD. */
@@ -292,7 +292,6 @@ typedef struct HvCpu {
        spaces' walks lost together, so it costs more now than it did when every switch bumped).
        A collision costs a re-walk, never a wrong answer. */
     uint32_t wc_bgen[1024];
-    uint32_t wc_clock;       /* picks the way an insert with no empty one replaces */
     uint32_t wc_armed;       /* the walk cache may answer: only tests set this now; the machine's rule is hv_wc_gate (mmu.c) */
     /* The panic dump (vmapple.c, hv_wc_dump): the last inserts, va and pa, newest at wc_log_at. */
     uint64_t wc_log[8], wc_log_pa[8];
@@ -519,10 +518,12 @@ enum {
 #define HV_PSTATE_I      (1u << 7)
 #define HV_PSTATE_F      (1u << 6)
 #define HV_PSTATE_PAN    (1u << 22)
+#define HV_PSTATE_UAO    (1u << 23)
 
-/* Which TLB table accesses at this EL use (EL0 for LDTR/STTR). */
+/* Which TLB table accesses at this EL use (EL0 for LDTR/STTR). UAO cancels
+   PAN's restriction of EL1 accesses to EL0 pages, so it also uses table 1. */
 static inline int hv_tlb_table(const HvCpu *cpu, int el) {
-    return el == 0 ? 0 : (cpu->pstate_extra & HV_PSTATE_PAN) ? 2 : 1;
+    return el == 0 ? 0 : ((cpu->pstate_extra & HV_PSTATE_PAN) && !(cpu->pstate_extra & HV_PSTATE_UAO)) ? 2 : 1;
 }
 
 /* Where slot `slot` of TLB table `table` is in cpu->tlb. The old layout keeps a slot's four tables side by side, so a

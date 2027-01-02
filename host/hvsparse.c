@@ -69,10 +69,20 @@ int hv_sparse_pack_progress(const char *src, const char *dst, void (*progress)(u
     /* Walk the data runs (SEEK_DATA/SEEK_HOLE), and skip zero chunks inside them too. */
     off_t pos = 0;
     while ((uint64_t)pos < size) {
+        errno = 0;
         off_t data = lseek(in, pos, SEEK_DATA);
-        if (data < 0) break; /* no more data */
+        if (data < 0) {
+            if (errno == ENXIO) break; /* no more data */
+            goto done;
+        }
+        if ((uint64_t)data >= size) break;
+        errno = 0;
         off_t hole = lseek(in, data, SEEK_HOLE);
-        if (hole < 0) hole = (off_t)size;
+        if (hole < 0) {
+            if (errno == ENXIO) hole = (off_t)size;
+            else goto done;
+        }
+        if ((uint64_t)hole > size || hole <= data) hole = (off_t)size;
         for (off_t at = data; at < hole;) {
             size_t n = (size_t)(hole - at < CHUNK ? hole - at : CHUNK);
             if (pread(in, buf, n, at) != (ssize_t)n) goto done;

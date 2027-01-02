@@ -1188,6 +1188,8 @@ static int looks_like_adt_root(const uint8_t *b, uint64_t avail) {
     return nprop > 0 && nprop <= 256 && nchild > 0 && nchild <= 256;
 }
 
+static uint64_t room_after(uint64_t off, uint64_t len);
+
 /* A copy of the boot tree the scan meets at its own root instead of at an anchor.
    iBoot builds one copy after another, and the copy the kernel takes is not always
    the one an anchor or an early boot_args named: on a Sonoma guest a later copy
@@ -1204,7 +1206,7 @@ static void consider_adt(uint64_t off, uint64_t avail) {
     uint64_t span = adt_walk(root, avail, 0, &dummy, 0, 0);
     if (!span) return;
     if (!adt_find_path(root, span, "/product", NULL) || !adt_find_path(root, span, "/arm-io", NULL)) return;
-    uint64_t room = off + span + 64 <= ram_size ? span + 64 : span;
+    uint64_t room = span + room_after(off, span);
     uint64_t after = span;
     patch_real = 1; /* its /product and /arm-io name this machine's tree */
     int changed = adt_patch(root, room, room, &after, 0, 0); /* in place only: iBoot still walks this copy */
@@ -1224,8 +1226,9 @@ static void consider_adt(uint64_t off, uint64_t avail) {
    own end, with no unchecked head start: a byte right behind the tree may be
    another structure, and growing over it would overwrite it. */
 static uint64_t room_after(uint64_t off, uint64_t len) {
-    uint64_t room = 0, cap = 64;
-    while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
+    if (off > ram_size || len > ram_size - off) return 0;
+    uint64_t room = 0, cap = 64, at = off + len;
+    while (room < cap && room < ram_size - at && ram[at + room] == 0) room++;
     return room;
 }
 
@@ -1237,8 +1240,9 @@ static uint64_t room_after(uint64_t off, uint64_t len) {
    structure, so the growth stops there. Only patch_final uses this: by then
    `boot_args` names the tree, so iBootStage1 is over. */
 static uint64_t slack_after(uint64_t off, uint64_t len) {
-    uint64_t room = 0, cap = 368;
-    while (room < cap && off + len + room < ram_size && ram[off + len + room] == 0) room++;
+    if (off > ram_size || len > ram_size - off) return 0;
+    uint64_t room = 0, cap = 368, at = off + len;
+    while (room < cap && room < ram_size - at && ram[at + room] == 0) room++;
     return room;
 }
 
@@ -1575,7 +1579,7 @@ static int patch_adt_containing(uint64_t hoff) {
         /* A tree found by its name has no published buffer size. iBoot's tree buffers carry a few
            kilobytes more than the tree itself, so a short serial may use a little of that; values
            that already fit never touch a byte past the tree. */
-        uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
+        uint64_t room = span + room_after(r, span);
         uint64_t after = span;
         patch_real = 1; /* the tree that owns this product name is this machine's */
         int changed = adt_patch(ram + r, room, room, &after, 0, 0);
@@ -1602,7 +1606,7 @@ static int patch_adt_containing_prop(uint64_t hoff) {
         if (!span || hoff < r || hoff >= r + span) continue;
         if (!adt_find_path(ram + r, span, "/product", NULL) ||
             !adt_find_path(ram + r, span, "/arm-io", NULL)) continue;
-        uint64_t room = r + span + 64 <= ram_size ? span + 64 : span;
+        uint64_t room = span + room_after(r, span);
         uint64_t after = span;
         patch_real = 1; /* its serial-number names this machine's tree */
         int changed = adt_patch(ram + r, room, room, &after, 0, 0);
@@ -1850,7 +1854,7 @@ static int repatch_tracked_adts(void) {
     for (int i = 0; i < ntracked_adt; i++) {
         uint64_t span = tracked_adt_span[i];
         if (tracked_adt[i] + span > ram_size) continue;
-        uint64_t room = tracked_adt[i] + span + 64 <= ram_size ? span + 64 : span;
+        uint64_t room = span + room_after(tracked_adt[i], span);
         uint64_t after = span;
         int n = adt_patch(ram + tracked_adt[i], room, room, &after, 0, 0);
         if (n < 0) continue;

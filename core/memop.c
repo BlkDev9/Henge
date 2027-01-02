@@ -737,7 +737,7 @@ static int kept_code_store(HvCpu *cpu, const HvMemOp *op, uint64_t va, uint64_t 
     HvMachine *m = cpu->m;
     uint64_t inpage = va & ((1ull << HV_TLB_PAGE_BITS) - 1);
     if (inpage + op->bytes > (1ull << HV_TLB_PAGE_BITS)) return 0;
-    int table = el ? ((cpu->pstate_extra & HV_PSTATE_PAN) ? 2 : 1) : 0;
+    int table = hv_tlb_table(cpu, el);
     const HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     if (cpu->m->watch_va || cpu->m->watch_pa || !hv_tlb_write_code_for(e, va)) return 0;
     const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);

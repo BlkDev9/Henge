@@ -11,16 +11,16 @@
    Two 16 KB pages: the engine, and a second page that reads as zero. */
 typedef struct HvAesKey {
     uint32_t len;
-    uint8_t key[32];
+    uint8_t key[64];
 } HvAesKey;
 
 /* One thing an AES page did, for the ring hv_aes_dump_panic prints (see below). */
 typedef struct HvAesEvent {
     uint8_t kind;      /* 'C' a command, 'R' a read, 'W' a write, 'I' the interrupt line, 'X' a word dropped */
-    uint8_t n;         /* a command's words (1..9) */
+    uint8_t n;         /* a command's words (1..17) */
     uint16_t count;    /* how many in a row were the same */
     uint32_t off;      /* the register (0x10000 | offset for the second page) */
-    uint32_t w[9];     /* the command's words; a read's or write's value in w[0] */
+    uint32_t w[17];    /* the command's words; a read's or write's value in w[0] */
     uint64_t when;     /* mach_absolute_time of this event (the last one, when one repeats) */
 } HvAesEvent;
 
@@ -29,7 +29,7 @@ typedef struct HvAes {
     HvGic *gic;
     int intid;
     uint32_t status, q_status, irq_status, irq_enable, watermark, flag_info;
-    uint32_t fifo[9];
+    uint32_t fifo[17];
     uint32_t fifo_idx;
     HvAesKey key[2];
     uint32_t iv[4][4];

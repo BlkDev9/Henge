@@ -1484,6 +1484,7 @@ int hv_machine_trans_cache_save(HvMachine *m, const char *path, int save_image) 
 
 void hv_machine_free(HvMachine *m) {
     page_async_stop(m); /* before anything the worker touches is freed: the JIT region, RAM, the cache */
+    hv_jit_image_free(m); /* the retained user image, if a boot kept one: its mapping and records */
     /* The persistent translation cache and the placed-code image (HV_JIT_IMAGE) are read out of the
        JIT region, the block table, the translation cache and the guest RAM the image hashes; write
        them before any of those is torn down. Saving after hv_jit_region_close left hv_jit_image_save
@@ -2025,23 +2026,43 @@ static inline void mmio_note(HvMachine *m, uint64_t pa, unsigned len, int write,
     __atomic_store_n(&h->val, val, __ATOMIC_RELAXED);
 }
 
-/* MMIO is accessed in naturally sized pieces of at most 8 bytes. */
+/* MMIO is accessed in naturally sized pieces of at most 8 bytes. An access that starts in one
+   region and crosses its end is split at the boundary, so a device handler never sees an offset
+   whose access runs past its region. */
 int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     void *p = hv_phys_ptr(m, pa, len);
     if (p) {
         memcpy(buf, p, len);
         return 0;
     }
-    HvMmio *d = hv_mmio_lookup(m, pa);
-    if (!d || len > 8) return -1;
-    if (!d->self_locked) hv_dev_lock(m);
-    uint64_t v = d->read ? d->read(d->opaque, pa - d->pa, len) : 0;
-    if (!d->self_locked) hv_dev_unlock(m);
-    mmio_note(m, pa, len, 0, v);
-    memcpy(buf, &v, len);
-    if (m->log >= 3)
-        fprintf(stderr, "mmio read  %s+%llx size %u = %llx pc %llx\n", d->name, (unsigned long long)(pa - d->pa), len,
-                (unsigned long long)v, (unsigned long long)m->access_pc);
+    if (len > 8) return -1;
+    uint8_t *out = buf;
+    for (unsigned done = 0; done < len;) {
+        uint64_t cur = pa + done;
+        unsigned avail = len - done;
+        HvRam *r = hv_ram_lookup(m, cur);
+        if (r && cur - r->pa < r->size) {
+            uint64_t left = r->size - (cur - r->pa);
+            unsigned n = left < avail ? (unsigned)left : avail;
+            memcpy(out + done, r->host + (cur - r->pa), n);
+            done += n;
+            continue;
+        }
+        HvMmio *d = hv_mmio_lookup(m, cur);
+        if (!d) return -1;
+        uint64_t left = d->size - (cur - d->pa);
+        unsigned n = left < avail ? (unsigned)left : avail;
+        if (!n) return -1;
+        if (!d->self_locked) hv_dev_lock(m);
+        uint64_t v = d->read ? d->read(d->opaque, cur - d->pa, n) : 0;
+        if (!d->self_locked) hv_dev_unlock(m);
+        mmio_note(m, cur, n, 0, v);
+        memcpy(out + done, &v, n);
+        if (m->log >= 3)
+            fprintf(stderr, "mmio read  %s+%llx size %u = %llx pc %llx\n", d->name, (unsigned long long)(cur - d->pa), n,
+                    (unsigned long long)v, (unsigned long long)m->access_pc);
+        done += n;
+    }
     return 0;
 }
 
@@ -2072,17 +2093,35 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
             }
         return 0;
     }
-    HvMmio *d = hv_mmio_lookup(m, pa);
-    if (!d || len > 8) return -1;
-    uint64_t v = 0;
-    memcpy(&v, buf, len);
-    if (!d->self_locked) hv_dev_lock(m);
-    if (d->write) d->write(d->opaque, pa - d->pa, v, len);
-    if (!d->self_locked) hv_dev_unlock(m);
-    mmio_note(m, pa, len, 1, v);
-    if (m->log >= 3)
-        fprintf(stderr, "mmio write %s+%llx size %u = %llx pc %llx\n", d->name, (unsigned long long)(pa - d->pa), len,
-                (unsigned long long)v, (unsigned long long)m->access_pc);
+    if (len > 8) return -1;
+    const uint8_t *in = buf;
+    for (unsigned done = 0; done < len;) {
+        uint64_t cur = pa + done;
+        unsigned avail = len - done;
+        HvRam *cr = hv_ram_lookup(m, cur);
+        if (cr && cur - cr->pa < cr->size) {
+            uint64_t left = cr->size - (cur - cr->pa);
+            unsigned n = left < avail ? (unsigned)left : avail;
+            if (hv_phys_write(m, cur, in + done, n) != 0) return -1;
+            done += n;
+            continue;
+        }
+        HvMmio *d = hv_mmio_lookup(m, cur);
+        if (!d) return -1;
+        uint64_t left = d->size - (cur - d->pa);
+        unsigned n = left < avail ? (unsigned)left : avail;
+        if (!n) return -1;
+        uint64_t v = 0;
+        memcpy(&v, in + done, n);
+        if (!d->self_locked) hv_dev_lock(m);
+        if (d->write) d->write(d->opaque, cur - d->pa, v, n);
+        if (!d->self_locked) hv_dev_unlock(m);
+        mmio_note(m, cur, n, 1, v);
+        if (m->log >= 3)
+            fprintf(stderr, "mmio write %s+%llx size %u = %llx pc %llx\n", d->name, (unsigned long long)(cur - d->pa), n,
+                    (unsigned long long)v, (unsigned long long)m->access_pc);
+        done += n;
+    }
     return 0;
 }
 

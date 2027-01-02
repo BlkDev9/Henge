@@ -180,7 +180,11 @@ keeps the answer for the pages it has asked about (the extent, or that the page 
 of the 2048 extents; a descent that meets an extent it already reached grows that extent directly,
 without the registry's mutex or a scan, and once the registry is full no further descent is paid (a
 page outside every extent records raw and is remembered as unanchored). `HV_ANCHORS=0` records user
-blocks by their raw VA again.
+blocks by their raw VA again. A user mapping whose file-backed code pages fault in lazily can be
+anchored to its lowest present page on one boot and to a lower run on another, so the anchor base is
+not stable for app mappings; the content lookup therefore keys on the block's in-page offset (below)
+and a replay's slide is the block's current VA less its plan's VA, which does not depend on the anchor.
+The exact `(VA, PA, flags)` key and the placed-code image still use the anchor.
 
 ## When it is used
 
@@ -202,13 +206,14 @@ lookup (`hv_trans_cache_hash_memo_arm`), and it is computed eight bytes a round 
 a byte at a time was a serial chain of 512 multiply-and-xor rounds for an ordinary block, four times
 over, before the decoder had started.
 
-The content index is per **exact block key** -- the invariant VA (the block's VA less its boot's
-anchor, or its raw VA for a plan with none), which of the two spaces it is in, its flags and a
+The content index is per **exact block key** -- the block's in-page address (its offset inside the
+16 KB page, independent of the mapping anchor), which of the two spaces it is in, its flags and a
 24-bit fingerprint of the block's first up to four words (`hv_trans_cache_code_fp`) -- not per
 guest page: one probe names that key's slot in the table, and the slot heads a chain of the key's plans
 (`content_next`, usually one), walked newest first. The fingerprint keeps plans of different code
-pages from sharing a chain when a one-page anchor reduces their invariant to the in-page offset;
-entries filed without one (0) keep the old key and lookups fall back to it. Looking up a block
+pages from sharing a chain when their page offset and first words match; entries filed without one (0)
+keep the old key and lookups fall back to it. The spill directory is keyed the same way (spill
+version 5). Looking up a block
 that is not cached used to
 walk every other plan of its 16 KB page (up to 128 entries of the entries array, under the cache
 lock), which on the 2026-12-27 warm macOS 27 boot made translation and lock waits 5-10x slower than

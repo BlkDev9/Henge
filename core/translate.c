@@ -122,9 +122,7 @@ typedef struct {
        low 48 bits slide and the top 16 stay as written. POD_FIXED:
        a constant that never moves (a sysreg value, the commpage's offset, the op word of a helper
        info). POD_KEY: hv_exec_key of a target page and its host addend, a TLB tag built for the
-       recording boot; after a slide the check it feeds misses and the exit takes its slow path.
-       POD_HOST: a pointer into this process's RAM mapping (put_lit_ptr), kept as an offset from its
-       region and rebuilt on replay. */
+       recording boot; after a slide the check it feeds misses and the exit takes its slow path. */
     uint8_t pkind[MAX_LITS];
     uint32_t npool;
     /* Direct-mapped cache of literal pool entries already emitted in this block: identical values
@@ -360,7 +358,7 @@ static int put_mov_imm(Emit *e, int reg, uint64_t value, int max) {
    (nearly all addresses, user and kernel) can be built in the register instead, in as many words: HV_MOVIMM=1
    (off: no measured gain on the Mac mix, 2026-11-08; on the lab desktop's benchmark, 2026-11-30, 20-70% slower, one
    JavaScriptCore run 11x). */
-enum { POD_FIXED = 0, POD_PC, POD_KEY, POD_HOST, POD_PC48, POD_HELPER, POD_DESC, POD_DESC_PATCH };
+enum { POD_FIXED = 0, POD_PC, POD_KEY, POD_PC48, POD_HELPER, POD_DESC, POD_DESC_PATCH };
 
 /* A literal use of a pool entry, for the fix-up pass to patch into the pool. Counted on its own:
    dedup shares a pool entry between several LDRs, so the fixes no longer share the pool's bound. */
@@ -418,10 +416,6 @@ static void put_lit_fixed(Emit *e, int reg, uint64_t value) { put_lit_kind(e, re
    TLB slot, and not an address that slides. It stays as written on replay; the check it feeds then
    misses and takes its slow exit path, which is correct at any slide. */
 static void put_lit_key(Emit *e, int reg, uint64_t value) { put_lit_kind(e, reg, value, POD_KEY); }
-
-/* A host pointer: the RAM region's base or its per-page code map (core/trans_cache.h keeps those
-   as offsets). Nothing in the emitted code needs to know: the value is the same in this run's words. */
-static void put_lit_ptr(Emit *e, int reg, uint64_t value) { put_lit_kind(e, reg, value, POD_HOST); }
 
 /* adr xR, <pool entry> */
 
@@ -1303,7 +1297,7 @@ static void ask_jump(Emit *e, uint32_t ask) {
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
-        uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
+        uint64_t target = pc + (uint64_t)(sext(insn & 0x3ffffff, 26) * 4);
         if (insn >> 31) {
             if (use_ras(e)) put_call(e, pc + 4, 0);
             else put_const_kind(e, 30, pc + 4, POD_PC);
@@ -1312,7 +1306,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         return 1;
     }
     if ((insn & 0xff000000) == 0x54000000) { /* B.cond, BC.cond */
-        uint64_t target = pc + (sext((insn >> 5) & 0x7ffff, 19) << 2);
+        uint64_t target = pc + (uint64_t)(sext((insn >> 5) & 0x7ffff, 19) * 4);
         uint32_t cond = insn & 0xf;
         if (cond >= 14) {
             put_branch_exit(e, target, 1);
@@ -1330,7 +1324,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     }
     /* CBZ/CBNZ (imm19) and TBZ/TBNZ (imm14) */
     int tb = (insn & 0x7e000000) == 0x36000000;
-    uint64_t target = pc + (tb ? sext((insn >> 5) & 0x3fff, 14) << 2 : sext((insn >> 5) & 0x7ffff, 19) << 2);
+    uint64_t target = pc + (uint64_t)(tb ? sext((insn >> 5) & 0x3fff, 14) * 4 : sext((insn >> 5) & 0x7ffff, 19) * 4);
     uint32_t bare = tb ? insn & ~(0x3fffu << 5) : insn & ~(0x7ffffu << 5);
     int rt = insn & 0x1f;
     if (!is_stolen(rt)) {
@@ -2065,15 +2059,6 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
         return 1;
     }
     if (!el1) return 0;
-    if (imm_form && field == 003) { /* MSR UAO, #imm */
-        uint8_t s = 15;
-        spill(e, &s, 1);
-        put(e, LDR_X(s, 28, HV_CPU_PSTATE_EXTRA));
-        put(e, ((imm & 1) ? 0xb2690000u : 0x9268f800u) | (uint32_t)s << 5 | s);
-        put(e, STR_X(s, 28, HV_CPU_PSTATE_EXTRA));
-        unspill(e, &s, 1);
-        return 1;
-    }
     if (!imm_form && reg == SR(3, 0, 1, 0, 0)) {
         /* SCTLR_EL1 writes usually only flip PAC enables (EnIA/IB/DA/DB); only M/DZE/WXN/E0E/EE/UCI
            need the helper (the block flags and the TLB depend on them). */
@@ -2139,27 +2124,71 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
         }
         return 2;
     }
-    if (imm_form && (field == 005 || field == 004)) { /* SPSel, PAN */
-        uint32_t flags = e->flags, bit = field == 005 ? HV_BLOCK_SPX : HV_BLOCK_PAN, on = imm & 1;
-        if (!!(flags & bit) == on) return 1; /* already so: nothing changes */
-        if (field == 005) {
-            put(e, ADD_SP_TO(6));                                                    /* mov x6, sp */
-            put(e, STR_X(6, 28, on ? HV_CPU_SP_EL0 : HV_CPU_SP_EL1));                /* the one in use goes to its bank */
-            put(e, LDR_X(6, 28, on ? HV_CPU_SP_EL1 : HV_CPU_SP_EL0));
-            put(e, 0x910000dfu);                                                     /* mov sp, x6 */
-            put(e, on ? 0x52800026u : 0x52800006u);                                  /* movz w6, #on */
-            put(e, 0xb9000000u | (HV_CPU_SPSEL / 4) << 10 | 28 << 5 | 6);            /* str w6, [x28, #spsel] */
-        } else {
-            put(e, LDR_X(6, 28, HV_CPU_PSTATE_EXTRA));
-            put(e, 0xd2a00807u);                                                     /* movz x7, #0x40, lsl #16: PAN */
-            put(e, (on ? 0xaa000000u : 0x8a200000u) | 7 << 16 | 6 << 5 | 6);
-            put(e, STR_X(6, 28, HV_CPU_PSTATE_EXTRA));
-        }
+    if (imm_form && field == 005) { /* SPSel, #imm */
+        uint32_t flags = e->flags, on = imm & 1;
+        if (!!(flags & HV_BLOCK_SPX) == on) return 1; /* already so: nothing changes */
+        put(e, ADD_SP_TO(6));                                                        /* mov x6, sp */
+        put(e, STR_X(6, 28, on ? HV_CPU_SP_EL0 : HV_CPU_SP_EL1));                    /* the one in use goes to its bank */
+        put(e, LDR_X(6, 28, on ? HV_CPU_SP_EL1 : HV_CPU_SP_EL0));
+        put(e, 0x910000dfu);                                                         /* mov sp, x6 */
+        put(e, on ? 0x52800026u : 0x52800006u);                                      /* movz w6, #on */
+        put(e, 0xb9000000u | (HV_CPU_SPSEL / 4) << 10 | 28 << 5 | 6);                /* str w6, [x28, #spsel] */
         put_lit(e, 15, pc + 4);
-        e->flags = on ? flags | bit : flags & ~bit;
+        e->flags = on ? flags | HV_BLOCK_SPX : flags & ~HV_BLOCK_SPX;
         put_ijc_jump(e, 1);
         e->flags = flags;
         return 2;
+    }
+    if (imm_form && field == 004) { /* PAN, #imm: effective only while UAO is clear */
+        uint32_t flags = e->flags, on = imm & 1;
+        if (on && (flags & HV_BLOCK_PAN)) return 1; /* raw and effective PAN already set */
+        put(e, LDR_X(6, 28, HV_CPU_PSTATE_EXTRA));
+        put(e, 0xd2a00807u);                                                         /* movz x7, #0x40, lsl #16: PAN */
+        put(e, (on ? 0xaa000000u : 0x8a200000u) | 7 << 16 | 6 << 5 | 6);
+        put(e, STR_X(6, 28, HV_CPU_PSTATE_EXTRA));
+        if (!on) {
+            if (!(flags & HV_BLOCK_PAN)) return 1; /* effective PAN already clear; raw bit cleared */
+            put_lit(e, 15, pc + 4);
+            e->flags = flags & ~HV_BLOCK_PAN;
+            put_ijc_jump(e, 1);
+            e->flags = flags;
+            return 2;
+        }
+        /* Setting raw PAN while effective PAN is clear: UAO decides whether the next block
+           uses the PAN TLB table. x6 still holds pstate_extra, so test its UAO bit. */
+        uint32_t to_cont = e->n;
+        put(e, 0x37000000u | (23u << 19) | 6u);                                     /* tbnz x6, #23, cont (patched) */
+        put_lit(e, 15, pc + 4);
+        e->flags = flags | HV_BLOCK_PAN;
+        put_ijc_jump(e, 1);
+        e->flags = flags;
+        patch_branch(&e->w[to_cont], (int64_t)e->n - to_cont);
+        return 1; /* with UAO set, effective PAN stays clear and the block carries on */
+    }
+    if (imm_form && field == 003) { /* UAO, #imm: changes whether PAN is effective */
+        uint32_t flags = e->flags, on = imm & 1;
+        put(e, LDR_X(6, 28, HV_CPU_PSTATE_EXTRA));
+        put(e, 0xd2a01007u);                                                         /* movz x7, #0x80, lsl #16: UAO */
+        put(e, (on ? 0xaa000000u : 0x8a200000u) | 7 << 16 | 6 << 5 | 6);
+        put(e, STR_X(6, 28, HV_CPU_PSTATE_EXTRA));
+        if (on) {
+            if (!(flags & HV_BLOCK_PAN)) return 1; /* effective PAN was already clear */
+            put_lit(e, 15, pc + 4);
+            e->flags = flags & ~HV_BLOCK_PAN;
+            put_ijc_jump(e, 1);
+            e->flags = flags;
+            return 2;
+        }
+        if (flags & HV_BLOCK_PAN) return 1; /* UAO was already clear (or PAN is already effective) */
+        /* Clearing UAO makes raw PAN effective: test its bit (x6 still holds pstate_extra). */
+        uint32_t to_cont = e->n;
+        put(e, 0x36000000u | (22u << 19) | 6u);                                     /* tbz x6, #22, cont (patched) */
+        put_lit(e, 15, pc + 4);
+        e->flags = flags | HV_BLOCK_PAN;
+        put_ijc_jump(e, 1);
+        e->flags = flags;
+        patch_branch(&e->w[to_cont], (int64_t)e->n - to_cont);
+        return 1; /* raw PAN clear: effective PAN stays clear and the block carries on */
     }
     return 0;
 }
@@ -2552,14 +2581,19 @@ static int translate_sysreg_inline(Emit *e, uint32_t insn, uint64_t pc) {
             put_const_to(e, rt, HV_CNTFRQ);
         }
         return 1;
-    case SR(3, 0, 4, 2, 3): /* PAN: a block is translated for one PAN state (HV_BLOCK_PAN) and every write ends it */
+    case SR(3, 0, 4, 2, 3): /* PAN: its value comes from pstate_extra; blocks carry the effective state */
         if (!read || !el1) return 0;
-        put_const_to(e, rt, (e->flags & HV_BLOCK_PAN) ? HV_PSTATE_PAN : 0);
+        put_pstate_bit(e, rt, 22, 1);
         return 1;
-    case SR(3, 0, 4, 2, 4): /* UAO */
+    case SR(3, 0, 4, 2, 4): /* UAO: reads inline; a write leaves the block for the dispatcher's flags */
         if (!el1) return 0;
-        put_pstate_bit(e, rt, 23, read);
-        return 1;
+        if (read) {
+            put_pstate_bit(e, rt, 23, 1);
+            return 1;
+        }
+        put_pstate_bit(e, rt, 23, 0);
+        put_exit(e, pc + 4);
+        return 2;
     case SR(3, 0, 4, 1, 0): /* SP_EL0: only while it is banked (SPSel = 1) */
         if (!el1 || !spx) return 0;
         if (read) put_load_field(e, rt, HV_CPU_SP_EL0);
@@ -2711,10 +2745,10 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         }
         put_helper(e, pc, insn, HV_OP_MSR); /* state blocks depend on may change */
         if (((insn >> 19) & 3) == 0 && (e->flags & HV_BLOCK_EL1)) {
-            /* MSR SPSel/PAN, #imm at EL1: the flags of the next block are known, so
+            /* MSR SPSel, #imm at EL1: the flags of the next block are known, so
                go to it through that flags' indirect-branch cache instead of the dispatcher. */
             uint32_t op1 = (insn >> 16) & 7, op2 = (insn >> 5) & 7, imm = (insn >> 8) & 1;
-            uint32_t bit = op1 == 0 && op2 == 5 ? HV_BLOCK_SPX : op1 == 0 && op2 == 4 ? HV_BLOCK_PAN : 0;
+            uint32_t bit = op1 == 0 && op2 == 5 ? HV_BLOCK_SPX : 0;
             if (bit) {
                 uint32_t flags = e->flags;
                 put_lit(e, 15, pc + 4);
@@ -2766,8 +2800,8 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
             /* TTBR0 (a process switch) and SCTLR carry on too: the indirect-branch
                cache reads the new salt at run time, and a change that matters to
                chained exits sets exit_req. */
-            if (!imm_form && reg != SR(3, 0, 1, 0, 2) && reg != SR(3, 0, 4, 2, 3) && reg != SR(3, 0, 4, 2, 0) &&
-                reg != SR(3, 0, 2, 0, 1) && reg != SR(3, 0, 2, 0, 2) && !e->no_ijc) {
+            if (!imm_form && reg != SR(3, 0, 1, 0, 2) && reg != SR(3, 0, 4, 2, 3) && reg != SR(3, 0, 4, 2, 4) &&
+                reg != SR(3, 0, 4, 2, 0) && reg != SR(3, 0, 2, 0, 1) && reg != SR(3, 0, 2, 0, 2) && !e->no_ijc) {
                 put_branch_exit(e, pc + 4, 0);
                 return 1;
             }
@@ -3570,28 +3604,6 @@ static void record_plan(HvMachine *m, HvBlock *b) {
         uint8_t kind;
         values[k] = e->pool[k];
         switch (e->pkind[k]) {
-        case POD_HOST: {
-            /* A host pointer, marked where the emitter put it (put_lit_ptr): a guest address that falls in a
-               host mapping's number range stays a guest address, and is not moved to another run's mapping on
-               replay. One inside no RAM region is a host address the format cannot state: not cached rather
-               than wrong. */
-            int found = 0;
-            kind = HV_TC_POOL_PLAIN;
-            for (int i = 0; i < m->nram && !found; i++) {
-                uintptr_t host = (uintptr_t)m->ram[i].host, maps = (uintptr_t)m->ram[i].code_pages;
-                if (host && at >= host && at < host + m->ram[i].size) {
-                    kind = HV_TC_POOL_RAM_HOST(i);
-                    values[k] = at - host;
-                    found = 1;
-                } else if (maps && at >= maps && at < maps + m->ram[i].npages) {
-                    kind = HV_TC_POOL_CODEPAGES(i);
-                    values[k] = at - maps;
-                    found = 1;
-                }
-            }
-            if (!found) return;
-            break;
-        }
         case POD_PC:
             /* An address computed from the block's own PC: it slides with the block (use_plan). */
             kind = HV_TC_POOL_PC;
@@ -4381,16 +4393,18 @@ _Static_assert(HV_TRANS_CACHE_MAX_WORDS == MAX_WORDS && HV_TRANS_CACHE_MAX_POOL 
 static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_t ninsns, uint64_t from_pa,
                     uint64_t slide) {
     Emit *e = &E;
-    /* `slide` is how far this block's PC moved: this boot's anchor less the one the plan was recorded
-       under (0 for the boot's own plans, for plans recorded under no anchor, and for a plan answered at
-       the VA it was recorded at). The bytes' hash decided that these bytes sit here now, so every guest
-       address the emitter built from a PC -- a branch target, an exit's PC, what an ADR/ADRP or a
-       literal load builds -- is the value the same instruction computes at this PC, which is the old
-       value plus the slide. Nothing else moves: a constant stays a constant, and a TLB exec key
-       (HV_TC_POOL_EXEC_KEY) was built for the recording run's mapping and TLB slot, so its check
-       simply misses and the exit takes its slow path. Host pointers are rebuilt from this run's
-       mappings, and the exit slots' targets (in the site records, and the words the stub data keeps
-       for the chain thunk) are rewritten by placement. */
+    /* `slide` is how far this block's PC moved: this block's VA less the VA the plan was recorded
+       at (0 for the boot's own plans and for a plan answered at the VA it was recorded at). Using
+       the VAs themselves rather than the two boots' mapping anchors keeps the slide exact when a
+       user mapping's anchor base changes as its pages fault in. The bytes' hash decided that these
+       bytes sit here now, so every guest address the emitter built from a PC -- a branch target,
+       an exit's PC, what an ADR/ADRP or a literal load builds -- is the value the same
+       instruction computes at this PC, which is the old value plus the slide. Nothing else moves:
+       a constant stays a constant, and a TLB exec key (HV_TC_POOL_EXEC_KEY) was built for the
+       recording run's mapping and TLB slot, so its check simply misses and the exit takes its slow
+       path. Host pointers are rebuilt from this run's mappings, and the exit slots' targets (in
+       the site records, and the words the stub data keeps for the chain thunk) are rewritten by
+       placement. */
     const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
     const int moved = b->pa != from_pa;
     const uint64_t delta = b->pa - from_pa; /* both pages are aligned: in-page offsets stay as they were */
@@ -4515,14 +4529,11 @@ static int use_plan(HvMachine *m, HvBlock *b, const HvTransCachePlan *p, uint32_
 
 static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
     HvTransCache *c = &m->trans_cache;
-    /* The anchor the block is looked up under, and the slide a plan from another boot's (or
-       another process's) placement moves by: the difference between this boot's anchor for the
-       mapping and the one the plan was recorded under. The kernel image's text anchor answers
-       its blocks; a user mapping's own base answers its (core/anchor.c). Zero means the plan is
-       in this boot's space already (recorded here, or recorded under no anchor, or outside the
-       image), and the raw space is the only one asked. */
+    /* The anchor the block is looked up under. A user mapping's anchor can be a run whose base
+       changes from boot to boot as pages fault in, so the slide a replay moves a plan by is the
+       block's current VA less the VA the plan was recorded at -- exact wherever the mapping or
+       the anchor moved. */
     uint64_t anchor = hv_map_anchor_lookup(m, b->va, !(b->flags & HV_BLOCK_EL1));
-    #define PLAN_SLIDE(anchor_file) ((anchor) && (anchor_file) ? (anchor) - (anchor_file) : 0)
     int idx = hv_trans_cache_find_key(c, b->va, b->pa, b->flags, anchor, NULL);
     if (idx >= 0) {
         m->stats.replay_key_hits++;
@@ -4531,7 +4542,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
             hv_trans_cache_hash(code, (size_t)entry->ninsns * 4) == entry->hash) {
             HvTransCachePlan p;
             if (hv_trans_cache_plan(c, (size_t)idx, &p) == 0 &&
-                use_plan(m, b, &p, entry->ninsns, b->pa, PLAN_SLIDE(entry->anchor)) == 0) {
+                use_plan(m, b, &p, entry->ninsns, b->pa, b->va - entry->va) == 0) {
                 /* Something asked for these bytes again: what makes room keeps this plan. */
                 hv_trans_cache_set_used(c, (size_t)idx, 1);
                 if (!entry->anchor) m->stats.replay_anchor0++;
@@ -4548,7 +4559,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         if (cidx >= 0 && cidx != idx) {
             HvTransCachePlan p;
             if (hv_trans_cache_plan(c, (size_t)cidx, &p) == 0 &&
-                use_plan(m, b, &p, ninsns, c->entries[cidx].pa, PLAN_SLIDE(c->entries[cidx].anchor)) == 0) {
+                use_plan(m, b, &p, ninsns, c->entries[cidx].pa, b->va - c->entries[cidx].va) == 0) {
                 hv_trans_cache_set_used(c, (size_t)cidx, 1);
                 m->stats.replay_content_hits++;
                 if (!c->entries[cidx].anchor) m->stats.replay_anchor0++;
@@ -4568,7 +4579,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         HvTransCacheEntry rec;
         uint32_t ninsns = 0;
         if (hv_trans_cache_spill_replay(c, b->va, b->pa, b->flags, 0, code, avail, &p, &ninsns, &rec, anchor) == 0 &&
-            use_plan(m, b, &p, ninsns, b->pa, PLAN_SLIDE(rec.anchor)) == 0) {
+            use_plan(m, b, &p, ninsns, b->pa, b->va - rec.va) == 0) {
             /* The record's own entry is the key the arena has to answer under, and its hash is of the
                same bytes: a promotion that cannot go in (already there, no room) costs nothing. */
             if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
@@ -4582,7 +4593,7 @@ static int replay_fill(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
         /* The locked form here would take c->lock again under hv_translate_replay's own hold:
            the first block of a boot with a spill file never came back from it. */
         if (hv_trans_cache_spill_replay_content_locked(c, b->va, b->flags, code, avail, &p, &ninsns, &spa, &rec, anchor) == 0 &&
-            use_plan(m, b, &p, ninsns, spa, PLAN_SLIDE(rec.anchor)) == 0) {
+            use_plan(m, b, &p, ninsns, spa, b->va - rec.va) == 0) {
             if (c->promote) hv_trans_cache_promote_locked(c, &rec, &p);
             c->spill_hits++;
             if (m->stats_interval) m->stats.cache_spill++;

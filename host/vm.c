@@ -889,7 +889,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         primary_started = 0;
     }
     if (!c->rom || !c->disk || !c->aux) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
-    machine_created = 1;
+    int disk_ready = 0, aux_ready = 0, machine_ready = 0, board_ready = 0;
+    const char *errmsg = NULL;
     /* A new boot starts with the walk cache's gate shut: only this boot's first
        drawn frame opens it (board_poll). */
     hv_wc_gate_set(0);
@@ -903,12 +904,23 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         signals_installed = 1;
     }
     signal(SIGPIPE, SIG_IGN); /* a guest connection closing at the far end must not end the machine */
-    if (hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
-    if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
-        return fail(err, errlen, "Cannot open the auxiliary storage.");
+    if (hv_disk_open(&disk, c->disk, 0, 0) != 0) {
+        errmsg = "Cannot open the disk image.";
+        goto create_fail;
+    }
+    disk_ready = 1;
+    if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0) {
+        errmsg = "Cannot open the auxiliary storage.";
+        goto create_fail;
+    }
+    aux_ready = 1;
     size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
     int r = c->jit_rx ? hv_machine_init_jit(m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(m, jit);
-    if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
+    machine_ready = 1; /* hv_machine_free releases whatever part of the init got as far as allocating */
+    if (r != 0) {
+        errmsg = "Cannot set up the JIT region.";
+        goto create_fail;
+    }
     m->log = c->log;
     m->gen_checks = getenv("HV_JIT_POISON") != NULL;
     if (getenv("HV_SLOW_MEM")) m->slow_mem = 1; /* debugging: every load and store through the helper */
@@ -976,12 +988,18 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
                 id.rom[0], id.rom[1], id.rom[2], id.rom[3], id.rom[4], id.rom[5],
                 c->installer ? " (an install keeps the firmware's own in the tree)" : "");
     }
-    if (hv_vmapple_create(&board, m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
-        return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
+    board_ready = 1; /* hv_vmapple_destroy releases whatever create got as far as allocating */
+    if (hv_vmapple_create(&board, m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0) {
+        errmsg = "Cannot build the machine (not enough memory for the guest's RAM?).";
+        goto create_fail;
+    }
     if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
     touch_native = 0; /* a new controller starts on the absolute-pointer face */
     touchbar_on = 0;  /* a new controller starts with the panel off the bus */
-    if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
+    if (hv_vmapple_load_rom(&board, c->rom) != 0) {
+        errmsg = "Cannot read the ROM (AVPBooter.vmapple2.bin).";
+        goto create_fail;
+    }
     if (board.usb && board.usb->ts_enabled) {
         HvNativeTouchUSB transport = {board.usb, touch_usb_connect, touch_usb_connected, touch_usb_report, touch_usb_keepalive, touch_usb_mapped};
         hv_native_touch_set_usb(&transport);
@@ -1051,7 +1069,18 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     atomic_store(&input_stopping, 0);
     start_refresh();
     start_cache_saver();
+    machine_created = 1;
     return 0;
+
+create_fail:
+    if (board_ready) hv_vmapple_destroy(&board);
+    if (disk_ready) hv_disk_close(&disk);
+    if (aux_ready) hv_disk_close(&aux);
+    if (machine_ready) {
+        m->trans_cache_saved = 1; /* nothing ran: the loaded cache need not be written back over a failed boot */
+        hv_machine_free(m);
+    }
+    return fail(err, errlen, errmsg ? errmsg : "Cannot create the machine.");
 }
 
 /* Set while the guest's CPU threads run, cleared when CPU 0 has finished with them. A restore writes

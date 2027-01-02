@@ -1117,8 +1117,11 @@ int main(void) {
             /* the same bytes at another VA of the same page are not those bytes' plan */
             CHECK(hv_trans_cache_find_content(&pg, va + 4, 1, w[i], 5, &n, 0, NULL) == -1);
         }
-        /* and the lookup crosses the page boundary: the next page's block is in its own run */
-        CHECK(hv_trans_cache_find_content(&pg, 0x14000, 1, w[0], 5, &n, 0, NULL) == -1); /* 16 KB page = 0x4000 */
+        /* the content lookup is by the block's bytes and in-page offset, not by its anchor-relative
+           VA: the same bytes at the next page's same offset are that plan, slid by the page delta
+           (a mapping's anchor base can change between boots as its pages fault in). The page's
+           own different bytes are not it. */
+        CHECK(hv_trans_cache_find_content(&pg, 0x14000, 1, w[0], 5, &n, 0, NULL) == 0); /* 16 KB page = 0x4000 */
         hv_trans_cache_free(&pg);
     }
 

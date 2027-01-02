@@ -53,11 +53,20 @@ int hv_vtdec_session_find(HvVtdec *d, const uint8_t *uuid) {
    when the answer went at once (the frame it names is dropped either way; the guest learns
    that from no callback, as before). */
 static void session_drop_frames(HvVtdec *d, HvVtdecSession *s) {
-    if (s->reply_len && d && !d->probe)
-        hv_vtdec_send(d, s->reply_buf, s->reply_len);
+    if (d && !d->probe) {
+        if (s->reply_len) hv_vtdec_send(d, s->reply_buf, s->reply_len);
+        for (int k = 0; k < s->nlater; k++)
+            if (s->later[k].reply_len) hv_vtdec_send(d, s->later[k].reply_buf, s->later[k].reply_len);
+    }
     s->reply_len = 0;
     s->lent = 0;
     s->dbuf_at = 0;
+    s->pending = 0;
+    s->has_buf = 0;
+    memset(s->buf_uuid, 0, sizeof s->buf_uuid);
+    s->req_id = 0;
+    s->frame_id = 0;
+    s->info_flags = 0;
     free(s->sbf);
     s->sbf = NULL;
     s->sbf_len = 0;
@@ -80,6 +89,33 @@ static int later_room(HvVtdecSession *s) {
     s->later = p;
     s->later_cap = cap;
     return 1;
+}
+
+/* Starts the oldest frame waiting behind the session's current one: moves its sample buffer,
+   frame metadata and held reply into the session's live fields, asks the guest for its output
+   buffer (`Dbuf`), and arms the wait. */
+static void session_start_next(HvVtdec *d, HvVtdecSession *s) {
+    if (!d || !s || s->nlater <= 0) return;
+    s->sbf = s->later[0].sbf;
+    s->sbf_len = s->later[0].sbf_len;
+    s->frame_id = s->later[0].frame_id;
+    s->info_flags = s->later[0].info_flags;
+    memcpy(s->reply_buf, s->later[0].reply_buf, sizeof s->reply_buf);
+    s->reply_len = s->later[0].reply_len;
+    for (int k = 1; k < s->nlater; k++) s->later[k - 1] = s->later[k];
+    s->nlater--;
+    s->later_bytes -= s->sbf_len;
+    s->lent = 0;
+    s->has_buf = 0;
+    memset(s->buf_uuid, 0, sizeof s->buf_uuid);
+    uint64_t next = ++d->next_req_id;
+    if (!d->next_req_id) d->next_req_id = 1;
+    s->req_id = (uint32_t)next;
+    s->pending = 1;
+    s->dbuf_at = hv_vtdec_now_ms();
+    uint8_t dbuf[256];
+    uint32_t dn = hv_vtdec_build_dbuf(dbuf, sizeof dbuf, s->uuid, next, s->frame_id);
+    if (dn) hv_vtdec_send(d, dbuf, dn);
 }
 
 static void session_clear(HvVtdec *d, int i) {
@@ -1282,8 +1318,8 @@ static void send_dfub(HvVtdec *d, const uint8_t *session_uuid, const uint8_t *uu
 
 static int answer_list(HvVtdec *d, const HvVtdecMsg *m, uint32_t key, int32_t *status, uint8_t *out,
                        uint32_t cap, uint32_t *out_len) {
-    uint32_t ver;
-    if (hv_vtdec_msg_u32(m, VT_K_VER, &ver) < 0) {
+    uint32_t ver = 0;
+    if (hv_vtdec_msg_u32(m, VT_K_VER, &ver) != 1) {
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
@@ -1303,8 +1339,8 @@ static int answer_list(HvVtdec *d, const HvVtdecMsg *m, uint32_t key, int32_t *s
 
 static int answer_dcap(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint32_t cap,
                        uint32_t *out_len) {
-    int32_t cod;
-    if (hv_vtdec_msg_s32(m, VT_K_COD, &cod) < 0) {
+    int32_t cod = 0;
+    if (hv_vtdec_msg_s32(m, VT_K_COD, &cod) != 1) {
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
@@ -1321,7 +1357,7 @@ static int answer_dcap(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
 static int answer_meps(const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint32_t cap,
                        uint32_t *out_len) {
     uint32_t ver = 0;
-    if (hv_vtdec_msg_u32(m, VT_K_VER, &ver) < 0) {
+    if (hv_vtdec_msg_u32(m, VT_K_VER, &ver) != 1) {
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
@@ -1348,12 +1384,12 @@ static int answer_meps(const HvVtdecMsg *m, int32_t *status, uint8_t *out, uint3
 static int answer_create(const HvVtdecMsg *m, int32_t err, int needs_codec, int32_t *status,
                          uint8_t *out, uint32_t cap, uint32_t *out_len, uint32_t *guest_ver) {
     int32_t cod = 0;
-    uint32_t ver;
-    if (needs_codec && hv_vtdec_msg_s32(m, VT_K_COD, &cod) < 0) {
+    uint32_t ver = 0;
+    if (needs_codec && hv_vtdec_msg_s32(m, VT_K_COD, &cod) != 1) {
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
-    if (hv_vtdec_msg_u32(m, VT_K_VER, &ver) < 0) {
+    if (hv_vtdec_msg_u32(m, VT_K_VER, &ver) != 1) {
         *status = HV_VTDEC_MALFORMED_MESSAGE;
         return 0;
     }
@@ -1546,6 +1582,8 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
             err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
         } else {
             free(d->sessions[si].fd);
+            d->sessions[si].fd = NULL;
+            d->sessions[si].fd_len = 0;
             session_drop_frames(d, &d->sessions[si]);
             hv_vtdec_decode_forget((HvVtdecDecode *)d->decode, si);
             d->sessions[si].fd = malloc(fd_len);
@@ -1576,6 +1614,16 @@ static int answer_dsta(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
 
 /* The `,sbf` of a dfrm: its bytes joined from every fragment (the device joined the messages
    first), the sample buffer's own little-endian atoms inside it. *got 1 when one came. */
+
+/* The answer to a dfrm the host accepts: the error and info flags, built where the frame's decode
+   call is to wait for it (the session's reply buffer, or a queued synchronous frame's). */
+static uint32_t dfrm_held_reply(const HvVtdecMsg *m, uint8_t *buf, uint32_t cap, uint32_t inf) {
+    HvVtdecReply rr;
+    hv_vtdec_reply_begin(&rr, m, buf, cap);
+    hv_vtdec_reply_s32(&rr, VT_K_ERR, HV_VTDEC_NO_ERROR);
+    hv_vtdec_reply_u32(&rr, VT_K_INF, inf);
+    return hv_vtdec_reply_end(&rr);
+}
 
 /* dfrm: a sample to decode. With no decoder started it is answered NO_DECODER and nothing else
    happens, as the reference host answers one. With one started the host asks the guest for an output
@@ -1622,12 +1670,22 @@ static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
            buffers: dropping one here would take it out of the hardware decoder's reference
            frames, and every frame after it would fail. */
         if (s->later_bytes + sbf_len <= HV_VTDEC_LATER_BYTES && later_room(s)) {
-            s->later[s->nlater].sbf = sbf;
-            s->later[s->nlater].sbf_len = sbf_len;
-            s->later[s->nlater].frame_id = frm;
-            s->later[s->nlater].info_flags = inf;
+            int li = s->nlater;
+            s->later[li].sbf = sbf;
+            s->later[li].sbf_len = sbf_len;
+            s->later[li].frame_id = frm;
+            s->later[li].info_flags = inf;
+            s->later[li].reply_len = 0;
+            if (!(inf & 1))
+                s->later[li].reply_len =
+                    dfrm_held_reply(m, s->later[li].reply_buf, sizeof s->later[li].reply_buf, inf);
             s->nlater++;
             s->later_bytes += sbf_len;
+            if (s->later[li].reply_len) {
+                *status = HV_VTDEC_NO_ERROR;
+                *out_len = 0;
+                return 1;
+            }
         } else {
             free(sbf);
             uint64_t req = ++d->next_req_id;
@@ -1662,11 +1720,7 @@ static int answer_dfrm(HvVtdec *d, const HvVtdecMsg *m, uint8_t *sbf, uint32_t s
            shows the order that works: its emit goes before its reply). Built now, sent after
            the frame's `Demt` or its failure. The slot still says no error: the message was
            taken, and the answer comes on queue 1. */
-        HvVtdecReply rr;
-        hv_vtdec_reply_begin(&rr, m, s->reply_buf, sizeof s->reply_buf);
-        hv_vtdec_reply_s32(&rr, VT_K_ERR, HV_VTDEC_NO_ERROR);
-        hv_vtdec_reply_u32(&rr, VT_K_INF, inf);
-        s->reply_len = hv_vtdec_reply_end(&rr);
+        s->reply_len = dfrm_held_reply(m, s->reply_buf, sizeof s->reply_buf, inf);
         if (s->reply_len) {
             *status = HV_VTDEC_NO_ERROR;
             *out_len = 0;
@@ -1709,6 +1763,9 @@ static int answer_dsts(HvVtdec *d, const HvVtdecMsg *m, int32_t *status, uint8_t
             err = HV_VTDEC_VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT;
         } else if (known >= 0 && (hv_vtdec_hardware() & (1 << known))) {
             free(d->sessions[si].tiles_fd);
+            d->sessions[si].tiles_fd = NULL;
+            d->sessions[si].tiles_fd_len = 0;
+            d->sessions[si].tiles = 0;
             d->sessions[si].tiles_fd = malloc(fd_len);
             if (d->sessions[si].tiles_fd) {
                 memcpy(d->sessions[si].tiles_fd, fds, fd_len);
@@ -2050,7 +2107,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
            it), opened otherwise. Its ,err carries the answer either way. */
         int32_t cod = 0;
         uint32_t ver = 0;
-        if (hv_vtdec_msg_s32(&m, VT_K_COD, &cod) < 0 || hv_vtdec_msg_u32(&m, VT_K_VER, &ver) < 0) {
+        if (hv_vtdec_msg_s32(&m, VT_K_COD, &cod) != 1 || hv_vtdec_msg_u32(&m, VT_K_VER, &ver) != 1) {
             *status = HV_VTDEC_MALFORMED_MESSAGE;
             return 0;
         }
@@ -2172,7 +2229,7 @@ int hv_vtdec_answer(HvVtdec *d, const uint8_t *msg, uint32_t len, int32_t *statu
             *status = HV_VTDEC_SESSION_NOT_FOUND;
             return 0;
         }
-        err = t == VT_T_DTFI ? HV_VTDEC_NO_ERROR : HV_VTDEC_UNIMPLEMENTED;
+        err = HV_VTDEC_UNIMPLEMENTED;
         return answer_err(&m, err, status, out, cap, out_len);
     default:
         /* a message this host does not know: answered unimplemented, as the reference host
@@ -2327,25 +2384,9 @@ int hv_vtdec_handle_host_reply(HvVtdec *d, const HvVtdecMsg *m, int32_t *status)
         d->sessions[si].dbuf_at = 0;
         d->sessions[si].pending = 0;
         d->sessions[si].has_buf = 0;
-                     /* A frame the guest sent while this one waited for its buffer (its decode returned at
+        /* A frame the guest sent while this one waited for its buffer (its decode returned at
            once): its buffer is asked for now, and it waits for the answer as this one did. */
-        if (d->sessions[si].nlater > 0) {
-            HvVtdecSession *s = &d->sessions[si];
-            s->sbf = s->later[0].sbf;
-            s->sbf_len = s->later[0].sbf_len;
-            s->frame_id = s->later[0].frame_id;
-            s->info_flags = s->later[0].info_flags;
-            for (int k = 1; k < s->nlater; k++) s->later[k - 1] = s->later[k];
-            s->nlater--;
-            s->later_bytes -= s->sbf_len;
-            uint64_t next = ++d->next_req_id;
-            if (!d->next_req_id) d->next_req_id = 1;
-            s->req_id = (uint32_t)next;
-            s->pending = 1;
-            uint8_t dbuf[256];
-            uint32_t dn = hv_vtdec_build_dbuf(dbuf, sizeof dbuf, s->uuid, next, s->frame_id);
-            if (dn) hv_vtdec_send(d, dbuf, dn);
-        }
+        if (d->sessions[si].nlater > 0) session_start_next(d, &d->sessions[si]);
         *status = HV_VTDEC_NO_ERROR;
         return 1;
     }
@@ -2386,6 +2427,10 @@ void hv_vtdec_wire_timeout(HvVtdec *d) {
         s->sbf_len = 0;
         s->pending = 0;
         s->dbuf_at = 0;
+        s->has_buf = 0;
+        s->lent = 0;
+        memset(s->buf_uuid, 0, sizeof s->buf_uuid);
+        if (s->nlater > 0) session_start_next(d, s);
         hv_vtdec_log(d, "a frame fails: the guest lent no buffer within %u ms",
                      (unsigned)HV_VTDEC_DBUF_WAIT_MS);
     }

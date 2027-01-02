@@ -67,7 +67,7 @@ static void aes_ring_io(HvAes *a, uint8_t kind, uint32_t off, uint32_t v) {
 }
 
 static void aes_ring_fifo(HvAes *a, uint32_t v) {
-    if (a->fifo_idx >= 9) { /* dropped: the FIFO was full (the command before it never completed) */
+    if (a->fifo_idx >= 17) { /* dropped: the FIFO was full (the command before it never completed) */
         aes_ring_io(a, 'X', 0, v);
         return;
     }
@@ -328,7 +328,7 @@ static void aes1_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     case REG_IRQ_ENABLE: a->irq_enable = (uint32_t)v; break;
     case REG_FIFO:
         aes_ring_fifo(a, (uint32_t)v);
-        if (a->fifo_idx < 9) a->fifo[a->fifo_idx++] = (uint32_t)v;
+        if (a->fifo_idx < 17) a->fifo[a->fifo_idx++] = (uint32_t)v;
         fifo_process(a);
         break;
     default:

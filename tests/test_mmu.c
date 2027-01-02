@@ -141,6 +141,12 @@ int main(void) {
     expect("PAN: EL1 read of an EL0 page", &cpu, 0x100014000, HV_ACC_READ, 1, 0, HV_FSC_PERMISSION(3));
     expect("PAN: EL1 page unaffected", &cpu, 0x100004000, HV_ACC_READ, 1, 0x40008000, 0);
     expect("PAN: LDTR uses EL0 rights", &cpu, 0x100014000, HV_ACC_READ, 0, 0x40014000, 0);
+    cpu.pstate_extra |= HV_PSTATE_UAO;
+    expect("PAN+UAO: EL1 read of an EL0 page", &cpu, 0x100014000, HV_ACC_READ, 1, 0x40014000, 0);
+    expect("PAN+UAO: EL1 write of an EL0 page", &cpu, 0x100014000, HV_ACC_WRITE, 1, 0x40014000, 0);
+    expect("PAN+UAO: the EL1 table serves it", &cpu, 0x100004000, HV_ACC_READ, 1, 0x40008000, 0);
+    cpu.pstate_extra &= ~(uint64_t)HV_PSTATE_UAO;
+    expect("PAN again: EL1 read denied", &cpu, 0x100014000, HV_ACC_READ, 1, 0, HV_FSC_PERMISSION(3));
     cpu.pstate_extra &= ~(uint64_t)HV_PSTATE_PAN;
     map(r0, 14, 48, 0x100018000, 3, 0x40018000 | PAGE | AF | AP(3) | UXN, 0); /* RO both, EL0 XN */
     expect("UXN: EL0 exec", &cpu, 0x100018000, HV_ACC_EXEC, 0, 0, HV_FSC_PERMISSION(3));

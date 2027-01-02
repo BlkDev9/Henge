@@ -33,17 +33,17 @@
    lock can repeat the line, and one unlock attempt must ask once. */
 static _Atomic unsigned lock_events;
 static double last_lock_event;
+static char console_line[256];
+static size_t console_line_len;
 
 static void console_output(void *opaque, uint8_t c) {
-    static char line[256];
-    static size_t n;
     (void)opaque;
     fputc(c, stdout);
     if (c == '\n') {
         fflush(stdout);
-        line[n] = 0;
-        n = 0;
-        if (strstr(line, "gIOScreenLockState/3")) {
+        console_line[console_line_len] = 0;
+        console_line_len = 0;
+        if (strstr(console_line, "gIOScreenLockState/3")) {
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             double now = (double)ts.tv_sec + ts.tv_nsec / 1e9;
@@ -56,8 +56,8 @@ static void console_output(void *opaque, uint8_t c) {
         return;
     }
     if (c == '\r') return;
-    if (n + 1 < sizeof line) line[n++] = (char)c;
-    else n = 0; /* an overlong line carries no marker; start over */
+    if (console_line_len + 1 < sizeof console_line) console_line[console_line_len++] = (char)c;
+    else console_line_len = 0; /* an overlong line carries no marker; start over */
 }
 
 /* pvpanic (MMIO): reads give the events supported, as QEMU's default
@@ -357,6 +357,8 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
                       const HvCfgParams *cfg, const uint8_t mac[6]) {
     memset(b, 0, sizeof *b);
     b->ram_fd = -1;
+    console_line_len = 0;
+    console_line[0] = 0;
     b->m = m;
     b->cpu = cpu;
     b->ncpus = cfg->nr_cpus ? (int)cfg->nr_cpus : 1;
@@ -402,9 +404,11 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
             fprintf(stderr, "hengevm: guest RAM (%llu MB) is backed by a file (the region outside the footprint was refused)\n", (unsigned long long)(ram_size >> 20));
             if (!getenv("HV_RAM_NO_PREFAULT")) {
                 struct PrefaultArgs *a = malloc(sizeof *a);
-                a->ram = b->ram, a->size = ram_size;
-                if (pthread_create(&b->prefault_thread, NULL, prefault_thread, a) == 0) b->prefault_started = 1;
-                else free(a);
+                if (a) {
+                    a->ram = b->ram, a->size = ram_size;
+                    if (pthread_create(&b->prefault_thread, NULL, prefault_thread, a) == 0) b->prefault_started = 1;
+                    else free(a);
+                }
             }
         }
     }
@@ -420,9 +424,11 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
                         (unsigned long long)(ram_size >> 20));
             if (!getenv("HV_RAM_NO_PREFAULT")) {
                 struct PrefaultArgs *a = malloc(sizeof *a);
-                a->ram = b->ram, a->size = ram_size;
-                if (pthread_create(&b->prefault_thread, NULL, prefault_thread, a) == 0) b->prefault_started = 1;
-                else free(a);
+                if (a) {
+                    a->ram = b->ram, a->size = ram_size;
+                    if (pthread_create(&b->prefault_thread, NULL, prefault_thread, a) == 0) b->prefault_started = 1;
+                    else free(a);
+                }
             }
         }
     }
@@ -512,6 +518,8 @@ void hv_vmapple_reset_cpu(HvVmapple *b) {
 void hv_vmapple_destroy(HvVmapple *b) {
     atomic_store(&lock_events, 0); /* the next boot counts its own login screens */
     last_lock_event = 0;
+    console_line_len = 0;
+    console_line[0] = 0;
     if (b->prefault_started) pthread_join(b->prefault_thread, NULL);
     /* Device workers and GPU completions can still touch RAM and the GIC. */
     hv_virtio_blk_destroy(b->root_blk);

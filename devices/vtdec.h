@@ -89,6 +89,8 @@ typedef struct HvVtdecSession {
         uint32_t sbf_len;
         int64_t frame_id;
         uint32_t info_flags;
+        uint8_t reply_buf[128]; /* a synchronous frame's answer held behind the frame */
+        uint32_t reply_len;     /* 0: answered immediately */
     } *later;
     int nlater, later_cap;
     size_t later_bytes;

@@ -6,6 +6,66 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### App records in the placed-code image restore when their mapping appears
+- **The 2027-01-02 `JIT_IMAGE=1` log restored 45,930 blocks and left 111,025 "stale" (`henge-prev.log`)**:
+  those were user records whose app mappings are not up yet at the text anchor's or the dyld shared
+  cache's stop-the-world restore, so every app still replayed its plan (and had no native code back).
+  A pending user record now stays in the image file, which stays mapped, with its placed words still
+  at the offsets the image gave them; the image version is 3 (`HV_JIT_IMAGE_VERSION`), adding a
+  24-bit first-words fingerprint at record bytes 84..87.
+- `core/jit_image.c`: records refused at restore with why 10/11 (no mapping/hash at the old VA) that
+  are user code are indexed by (in-page offset, flags, fingerprint). `hv_jit_image_user_restore`
+  runs from `lookup()` before translation/replay: it hashes the block's bytes, matches a pending
+  record, slides the pool and exit targets by the block's new VA less the recording VA, restores
+  its hot/cold words, pool, site words and slots at the recorded offsets, publishes and chains it,
+  and drops the record from pending. A record whose ring segment was evicted before its app starts
+  (epoch changed) or whose build generation was flushed (`jit_gen`) is left to its plan. The
+  retained context is freed by `hv_machine_free` (`hv_jit_image_free`).
+- Restored pool host pointers now move by the block page's physical delta (`restore_pool`, matching
+  `use_plan`), so an app page at a new physical address does not keep pointers into last boot's page;
+  records whose pool names another page are still refused. Restored slots also fill
+  `slot_site`/`slot_stub`/`slot_cond` for the eviction scan, which the full restore had left unset.
+  Capture's plan lookup falls back to the content lookup when the exact `(VA, PA, flags)` key misses
+  (a lazily restored app block has no plan under this boot's PA), so a later save keeps its native
+  words instead of skipping them as "without a plan".
+- Verified on the build Mac: `test_jit_image` (including a new test that restores a program at a new
+  VA and new physical page from the retained image with no plan replay and saves it again, 13/13
+  blocks), `test_trans_cache`, `test_jit`, `test_aot`, and `test_boot27` all pass. Not booted in a
+  guest: a `JIT_IMAGE=1` log should show `N app records kept for their mappings` at boot and
+  `image_blocks` rising as apps run, with `trans cache replay` dropping.
+
+### Warm replays key on the block's page offset, not on a mapping anchor that changes with faulting
+- **The warm boot with the new knobs off (`henge 2.log`, build `004d8c2557e7`, Mac14,2, 3 CPUs,
+  2048 MB, 768 MB JIT, all new knobs off) loaded 4,141,807 plans (1,309.7 MB) and still retranslated
+  much of the boot and every app.** At 6 s it ran `translated 146K/s` with `content hits
+  54,189/s` against `content misses 83,401/s`, and `from the file/s 62,621` (43%); at 79 s with
+  Finder active, content hits were 17,783/s and misses 21,366/s (51% from the file); over the
+  session 3 turn-overs evicted 3,431,706 plans and 1,510,724 went to the spill. Each miss was
+  recorded as a new plan, filled the arena past its 90% gate, turned it over and evicted the
+  warm plans for apps not yet launched, which then missed again.
+- **Why a plan whose bytes were in the file missed:** the content table and the spill directory
+  keyed a block by `va - anchor`, and a user mapping's anchor is the base of the contiguous
+  mapped, readable run found by walking the page tables down until a hole. macOS faults
+  file-backed code pages in lazily, so that base is whichever lowest page happened to be present
+  when the mapping was first touched: one boot it can be the 16 KB page itself, another a page
+  or run far below it. The same block then has a different `va - anchor`, and both the content
+  lookup and the spill probe miss even though the bytes and their offset in the page are the same.
+  A kernel image and the dyld shared cache are present as a whole and their anchors are stable;
+  app mappings are not.
+- `core/trans_cache.c`: the content key is now the block's offset inside its 16 KB page (with the
+  anchor space, flags and the 24-bit first-words fingerprint, which already split one-page
+  anchors). The chain is still verified by the bytes' own hash and length. `core/trans_cache.h`:
+  `HV_TRANS_SPILL_VERSION` is 5 and the spill directory uses the same page-offset key; an old
+  spill is reformatted on open as any fingerprint change is. `core/translate.c`: `use_plan`'s
+  slide is now the block's current VA less the VA the plan was recorded at, exact for any anchor
+  or mapping move (the candidate pool, site targets and host-pointer relocation are otherwise
+  unchanged). The exact `(va, pa, flags)` key and the JIT image's own geometry are untouched.
+- Verified on the build Mac: `build/test_trans_cache` (0 failures), `build/test_jit` (13 programs
+  x 2 seeds), `build/test_aot` (62 checks), `build/test_jit_image`, and `build/test_boot27` (45
+  checks) all pass; the warm slide replay still places 4099 blocks through content hits. Not
+  booted in a guest: the next warm boot's `trans cache replay` line should show content hits far
+  above misses and fewer turn-overs (`content misses` was the majority of translations before).
+
 ### A page unit's unpatched link looks its target up in the branch cache instead of the dispatcher
 - **The 2027-01-02 default-knobs log was slow while the same build with the new knobs off was
   smooth** (`henge.log` vs `henge 2.log`, build `004d8c2557e7`, Mac14,2, 3 CPUs, 2048 MB, 768 MB

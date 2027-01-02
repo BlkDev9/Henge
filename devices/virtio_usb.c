@@ -63,8 +63,8 @@ void hv_vusb_set_online(HvVirtioUsb *d, int on) {
 static void drain_responses(HvVirtioUsb *d) {
     HvVirtio *v = &d->vio;
     static HvVirtqElem e;
-    int any = 0;
-    while (hv_virtq_pop(v, RSPQ, &e) > 0) {
+    int any = 0, r;
+    while ((r = hv_virtq_pop(v, RSPQ, &e)) > 0) {
         uint32_t total = 0;
         for (int s = 0; s < e.nseg; s++)
             if (!e.seg[s].write) total += e.seg[s].len;
@@ -80,6 +80,7 @@ static void drain_responses(HvVirtioUsb *d) {
         hv_virtq_push(v, RSPQ, &e, 0);
         any = 1;
     }
+    if (r < 0) { hv_virtq_push(v, RSPQ, &e, 0); any = 1; } /* a broken chain was taken: give the head back */
     if (any) hv_virtio_interrupt(v);
 }
 
@@ -91,7 +92,8 @@ static void deliver_requests(HvVirtioUsb *d) {
     while (d->out_head != d->out_tail) {
         HvVusbMsg *m = &d->out[d->out_head % HV_VUSB_RING];
         int r = hv_virtq_pop(v, REQQ, &e);
-        if (r <= 0) break;
+        if (r < 0) { hv_virtq_push(v, REQQ, &e, 0); any = 1; break; }
+        if (r == 0) break;
         uint32_t room = hv_virtq_writable(&e), payload = m->data ? m->len : 0;
         if (room < 6 + payload) {
             /* The guest sizes its buffers for the largest transfer it takes;

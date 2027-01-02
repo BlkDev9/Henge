@@ -63,7 +63,7 @@ static void walk_perms(HvCpu *cpu, HvWalk *out, int el, HvAccess acc) {
         out->w = (uint8_t)(el0_access && !read_only);
         out->x = (uint8_t)!out->uxn;
     } else {
-        int pan = (cpu->pstate_extra & HV_PSTATE_PAN) && el0_access;
+        int pan = (cpu->pstate_extra & HV_PSTATE_PAN) && !(cpu->pstate_extra & HV_PSTATE_UAO) && el0_access;
         out->r = (uint8_t)!pan;
         out->w = (uint8_t)(!pan && !read_only);
         /* EL1 never executes what EL0 can write. */
@@ -2819,8 +2819,8 @@ void hv_wc_dump(HvMachine *m) {
         for (uint32_t s = 0; s < HV_WC_SETS; s++)
             for (int w = 0; w < HV_WC_WAYS; w++)
                 if (cpu->wc[s][w].tag) live++;
-        fprintf(stderr, "  wc cpu %u: gate %d armed %u, %u live of %u, clock %u, %llu bad checked\n", i, hv_wc_gate, cpu->wc_armed, live,
-                (unsigned)HV_WC_SETS * HV_WC_WAYS, cpu->wc_clock,
+        fprintf(stderr, "  wc cpu %u: gate %d armed %u, %u live of %u, %llu bad checked\n", i, hv_wc_gate, cpu->wc_armed, live,
+                (unsigned)HV_WC_SETS * HV_WC_WAYS,
                 (unsigned long long)__atomic_load_n(&hv_cpu_stats(cpu)->wc_check_bad, __ATOMIC_RELAXED));
         for (int k = 0; k < 8; k++) { /* newest first, until the ring has an unused slot */
             uint32_t at = (cpu->wc_log_at - (uint32_t)k) & 7;

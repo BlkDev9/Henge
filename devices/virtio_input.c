@@ -89,11 +89,12 @@ static void notify(HvVirtio *v, int q) {
     if (getenv("HV_INPUT_LOG")) fprintf(stderr, "virtio-input %s: notify queue %d\n", ((HvVirtioInput *)v->dev)->kind == HV_VINPUT_KEYBOARD ? "keyboard" : "mouse", q);
     if (q != STATUSQ) return; /* new event buffers: delivered at the next poll */
     static HvVirtqElem e;
-    int any = 0;
-    while (hv_virtq_pop(v, q, &e) > 0) {
+    int any = 0, r;
+    while ((r = hv_virtq_pop(v, q, &e)) > 0) {
         hv_virtq_push(v, q, &e, 0);
         any = 1;
     }
+    if (r < 0) { hv_virtq_push(v, q, &e, 0); any = 1; } /* a broken chain was taken: give the head back */
     if (any) hv_virtio_interrupt(v);
 }
 
@@ -154,7 +155,9 @@ void hv_virtio_input_poll(HvVirtioInput *d) {
     int any = 0;
     pthread_mutex_lock(&d->mu);
     while (d->head != d->tail) {
-        if (hv_virtq_pop(v, EVENTQ, &e) <= 0) break; /* no buffer posted: keep it for later */
+        int r = hv_virtq_pop(v, EVENTQ, &e);
+        if (r < 0) { hv_virtq_push(v, EVENTQ, &e, 0); any = 1; break; }
+        if (r == 0) break; /* no buffer posted: keep it for later */
         uint32_t i = d->head++ % HV_VINPUT_RING;
         uint8_t ev[8];
         memcpy(ev, &d->ring[i].type, 2);

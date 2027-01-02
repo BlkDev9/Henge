@@ -848,7 +848,9 @@ static void check_frame(void) {
     nsent = 0;
     CHECK(hv_vtdec_msg_parse(&g, reply, rn));
     CHECK(hv_vtdec_handle_host_reply(&d, &g, &st) == 1);
-    CHECK(nsent == 2 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4));
+    CHECK(nsent == 3 && !memcmp(sent[0] + 8, "Demt", 4) && !memcmp(sent[1] + 8, "Dfub", 4) &&
+          !memcmp(sent[2] + 8, "dfrm", 4)); /* the promoted frame's held-back answer, after its emit */
+    CHECK(be64get(sent[2] + 32) == 303);
     CHECK(d.sessions[0].sbf == NULL && d.sessions[0].pending == 0 && d.sessions[0].nlater == 0);
     d.sessions[0].fd = NULL, d.sessions[0].fd_len = 0;
 }

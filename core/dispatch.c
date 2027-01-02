@@ -113,6 +113,10 @@ void hv_flush_blocks(HvMachine *m) {
     m->stats.block_flushes++;
     m->evict_state = 0; /* a partial eviction is moot: everything its cursor would have walked is going */
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
+    /* A full flush invalidates the retained user image's placement (its records cannot go back into
+       a region that has been reset and may already hold new code). Release it here rather than
+       keeping its mapping and records alive for the rest of the boot. */
+    hv_jit_image_free(m);
     /* The plans stay: a plan is the translation of a page's bytes, and those are the same after a
        flush. Dropping them would throw away the boot's work at its first flush. */
     reset_retrans();
@@ -887,7 +891,7 @@ static void unpark(HvCpu *cpu) {
 static uint32_t block_flags(HvCpu *cpu) {
     uint32_t flags = cpu->el ? HV_BLOCK_EL1 : 0;
     if (cpu->el && cpu->spsel) flags |= HV_BLOCK_SPX;
-    if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN)) flags |= HV_BLOCK_PAN;
+    if (cpu->el && (cpu->pstate_extra & HV_PSTATE_PAN) && !(cpu->pstate_extra & HV_PSTATE_UAO)) flags |= HV_BLOCK_PAN;
     uint32_t fpen = (cpu->cpacr_el1 >> 20) & 3;
     if (fpen == 0 || fpen == 2 || (fpen == 1 && cpu->el == 0)) flags |= HV_BLOCK_FPOFF;
     if ((cpu->sctlr_el1 >> 14) & 1) flags |= HV_BLOCK_DZE;
@@ -1151,6 +1155,21 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
         if (ram->code_hash) hv_code_check_note(ram, pg);
+    }
+    /* An app block whose mapping came up after the image restore can still have its native words
+       in the retained image: match its bytes at the in-page offset and put the record back in
+       place, as a replay of its own placed code instead of its plan. */
+    if (user_block && !once && code && avail) {
+        HvBlock *ib = NULL;
+        if (hv_jit_image_user_restore(m, cpu, va, pa, flags, gen, ram, code, avail,
+                                      (uint8_t)(cpu->index + 1), &ib) && ib) {
+            __atomic_or_fetch(&ram->smc[pg].mask,
+                              hv_code_bits((pa - ram->pa) & ((1ull << HV_TLB_PAGE_BITS) - 1), 4ull * ib->ninsns),
+                              __ATOMIC_SEQ_CST);
+            __atomic_sub_fetch(&ram->smc[pg].xlat, 1, __ATOMIC_SEQ_CST);
+            front_put(cpu, jc, j, va, ib);
+            return ib;
+        }
     }
     /* HV_REVIVE: a write to a page drops its blocks, and a guest JIT rewrites pages whose functions are running all the
        time; most of those translations are made again from the same instructions. Look for a stale one of the same VA,
@@ -2015,7 +2034,7 @@ static void print_stats(HvCpu *cpu) {
                 RATE(code_protects), RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,
                 RATE(tr_waits), RATE(tr_wait_ticks) / 240000.0);
         {
-            static const char *tn[HV_TR_COUNT] = {"other", "publish", "retire", "revive", "chain", "unchain", "invalidate", "flush", "evict-blocks"};
+            static const char *tn[HV_TR_COUNT] = {"other", "publish", "retire", "revive", "chain", "unchain", "invalidate", "flush", "evict-blocks", "image"};
             int any = 0;
             for (int i = 0; i < HV_TR_COUNT; i++)
                 if (s->tr_hold_ticks[i] != last->tr_hold_ticks[i] || s->tr_wait_ticks_by[i] != last->tr_wait_ticks_by[i]) any = 1;

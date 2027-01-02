@@ -437,9 +437,18 @@ typedef struct Text {
 } Text;
 
 static void add(Text *t, const char *s, size_t n) {
-    if (t->len + n + 1 > t->cap) {
-        t->cap = (t->len + n + 1) * 2;
-        t->s = realloc(t->s, t->cap);
+    if (n > SIZE_MAX - t->len - 1) return;
+    size_t need = t->len + n + 1;
+    if (need > t->cap) {
+        size_t cap = t->cap ? t->cap : 64;
+        while (cap < need) {
+            if (cap > SIZE_MAX / 2) { cap = need; break; }
+            cap *= 2;
+        }
+        char *grown = realloc(t->s, cap);
+        if (!grown) return; /* keep the text built so far */
+        t->s = grown;
+        t->cap = cap;
     }
     memcpy(t->s + t->len, s, n);
     t->len += n;
@@ -611,13 +620,15 @@ static int hex(int c) {
     return -1;
 }
 
-/* Percent-decodes a URL path, and refuses any that could leave the folder. */
+/* Percent-decodes a URL path, and refuses any that could leave the folder. The result is
+   normalized: leading slash, single slashes, no `.` segments, and `/` for the root itself. */
 static int decode_path(const char *in, char *out, size_t cap) {
     size_t n = 0;
     for (const char *p = in; *p; p++) {
         int c = (unsigned char)*p;
         if (c == '%') {
-            int a = hex(p[1]), b = a < 0 ? -1 : hex(p[2]);
+            if (!p[1] || !p[2]) return -1;
+            int a = hex(p[1]), b = hex(p[2]);
             if (a < 0 || b < 0) return -1;
             c = a * 16 + b;
             p += 2;
@@ -628,11 +639,22 @@ static int decode_path(const char *in, char *out, size_t cap) {
     }
     out[n] = 0;
     if (out[0] != '/') return -1;
-    for (const char *s = out; s; s = strchr(s + 1, '/')) {
-        const char *part = s + 1, *end = strchr(part, '/');
-        size_t len = end ? (size_t)(end - part) : strlen(part);
+    size_t w = 0;
+    const char *p = out;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *part = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - part);
+        if (len == 1 && part[0] == '.') continue;
         if (len == 2 && part[0] == '.' && part[1] == '.') return -1;
+        out[w++] = '/';
+        memmove(out + w, part, len);
+        w += len;
     }
+    if (!w) out[w++] = '/';
+    out[w] = 0;
     return 0;
 }
 
@@ -640,6 +662,31 @@ static int local_path(const char *path, char *out, size_t cap) {
     int n = snprintf(out, cap, "%s%s", root, path);
     if (n < 0 || (size_t)n >= cap) return -1;
     while (n > 1 && out[n - 1] == '/') out[--n] = 0;
+    return 0;
+}
+
+/* Whether a directory component below the share root (the final component excluded) is a
+   symbolic link: any such link would let a path leave the folder, as O_NOFOLLOW only guards the
+   final component. 1 if one is, 0 if not (or an intermediate is missing), -1 on a bad path. */
+static int intermediate_symlink(const char *local) {
+    size_t rl = strlen(root);
+    if (strncmp(local, root, rl) != 0) return -1;
+    const char *p = local + rl;
+    while (*p == '/') p++;
+    while (*p) {
+        while (*p && *p != '/') p++;
+        const char *next = p;
+        while (*next == '/') next++;
+        if (!*next) break; /* the last component itself */
+        if ((size_t)(p - local) >= PATH_MAX) return -1;
+        char prefix[PATH_MAX];
+        memcpy(prefix, local, (size_t)(p - local));
+        prefix[p - local] = 0;
+        struct stat st;
+        if (lstat(prefix, &st) != 0) return errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+        if (S_ISLNK(st.st_mode)) return 1;
+        p = next;
+    }
     return 0;
 }
 
@@ -682,7 +729,9 @@ static int do_propfind(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0 || stat(local, &st) != 0) return respond_empty(c, r, 404, "Not Found");
+    if (local_path(r->path, local, sizeof local) != 0 || intermediate_symlink(local) != 0)
+        return respond_empty(c, r, 404, "Not Found");
+    if (lstat(local, &st) != 0 || S_ISLNK(st.st_mode)) return respond_empty(c, r, 404, "Not Found");
     Text t = {0};
     adds(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
     const char *slash = strrchr(r->path, '/');
@@ -723,7 +772,7 @@ static int do_get(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 404, "Not Found");
+    if (local_path(r->path, local, sizeof local) != 0 || intermediate_symlink(local) != 0) return respond_empty(c, r, 404, "Not Found");
     int fd = open(local, O_RDONLY | O_NOFOLLOW);
     if (fd < 0 || fstat(fd, &st) != 0) {
         if (fd >= 0) close(fd);
@@ -786,7 +835,7 @@ static int do_get(Conn *c, Request *r) {
 static int do_put(Conn *c, Request *r) {
     char local[PATH_MAX], temp[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) {
+    if (local_path(r->path, local, sizeof local) != 0 || intermediate_symlink(local) != 0) {
         body_discard(c, r);
         return respond_empty(c, r, 403, "Forbidden");
     }
@@ -852,7 +901,8 @@ static int remove_path(const char *local) {
 static int do_delete(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
-    if (strcmp(r->path, "/") == 0 || local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
+    if (strcmp(r->path, "/") == 0 || local_path(r->path, local, sizeof local) != 0 || intermediate_symlink(local) != 0)
+        return respond_empty(c, r, 403, "Forbidden");
     if (remove_path(local) != 0) return errno == ENOENT ? respond_empty(c, r, 404, "Not Found") : respond_empty(c, r, 403, "Forbidden");
     return respond_empty(c, r, 204, "No Content");
 }
@@ -860,7 +910,8 @@ static int do_delete(Conn *c, Request *r) {
 static int do_mkcol(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
+    if (local_path(r->path, local, sizeof local) != 0 || intermediate_symlink(local) != 0)
+        return respond_empty(c, r, 403, "Forbidden");
     if (mkdir(local, 0755) == 0) return respond_empty(c, r, 201, "Created");
     if (errno == EEXIST) return respond_empty(c, r, 405, "Method Not Allowed");
     if (errno == ENOENT) return respond_empty(c, r, 409, "Conflict");
@@ -871,8 +922,9 @@ static int do_move_copy(Conn *c, Request *r, int move) {
     if (body_discard(c, r) != 0) return -1;
     char from[PATH_MAX], to[PATH_MAX];
     struct stat st;
-    if (!r->destination[0] || strcmp(r->path, "/") == 0 || local_path(r->path, from, sizeof from) != 0 ||
-        local_path(r->destination, to, sizeof to) != 0)
+    if (!r->destination[0] || strcmp(r->path, "/") == 0 || strcmp(r->destination, "/") == 0 ||
+        local_path(r->path, from, sizeof from) != 0 || local_path(r->destination, to, sizeof to) != 0 ||
+        intermediate_symlink(from) != 0 || intermediate_symlink(to) != 0)
         return respond_empty(c, r, 400, "Bad Request");
     if (stat(from, &st) != 0) return respond_empty(c, r, 404, "Not Found");
     int existed = stat(to, &st) == 0;
@@ -896,9 +948,9 @@ static int do_lock(Conn *c, Request *r) {
     int status = 200;
     char local[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
-    if (stat(local, &st) != 0) { /* locking a name that isn't there makes an empty file */
-        int fd = open(local, O_CREAT | O_WRONLY, 0644);
+    if (local_path(r->path, local, sizeof local) != 0 || intermediate_symlink(local) != 0) return respond_empty(c, r, 403, "Forbidden");
+    if (lstat(local, &st) != 0) { /* locking a name that isn't there makes an empty file */
+        int fd = open(local, O_CREAT | O_WRONLY | O_NOFOLLOW, 0644);
         if (fd < 0) return respond_empty(c, r, 409, "Conflict");
         close(fd);
         status = 201;
@@ -1681,7 +1733,10 @@ int hv_share_start(const char *folder, const char *socket_path, const char *agen
     snprintf(agent_path, sizeof agent_path, "%s", agent ? agent : "");
     /* The touch companion travels next to the sharing agent in the app bundle. */
     snprintf(touch_agent_path, sizeof touch_agent_path, "%s", agent_path);
-    if (strrchr(touch_agent_path, '/')) snprintf(strrchr(touch_agent_path, '/') + 1, 32, "%s", "henge-touch-agent.tar.gz");
+    const char *slash = strrchr(agent_path, '/');
+    if (slash)
+        snprintf(touch_agent_path, sizeof touch_agent_path, "%.*s%s", (int)(slash - agent_path + 1), agent_path,
+                 "henge-touch-agent.tar.gz");
     snprintf(audio_tool_path, sizeof audio_tool_path, "%s", audio_tool ? audio_tool : "");
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     if (strlen(socket_path) >= sizeof addr.sun_path) {

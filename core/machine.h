@@ -523,6 +523,7 @@ typedef struct HvMachine {
        is published after that (their records need it, and it is not there yet at the text
        anchor's flush). */
     int image_asked, image_done, image_pass2;
+    void *image_user; /* core/jit_image.c's retained user records (pending app blocks, if any) */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.

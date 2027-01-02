@@ -145,18 +145,25 @@ slide to the recording boot is known — and at the next flush, with every CPU
 parked and the region reset, the blocks go back: each at its recorded JIT word
 offset (the chunk trampolines go back where the blocks' own branches to their
 chunk's loaders name them), the pool rebuilt for this boot (host pointers from
-this boot's mappings, guest addresses moved by the anchor slide, a user mapping
-that moved leaving its blocks to their plans), fresh slot numbers written into
-the stubs and the slots' side state filled as placement fills it, and the exits
-re-chained exactly as placement chains them — same-page exits to blocks that are
-here now, the page units' links within their own segment, everything else left
-on its stub. Then one instruction-cache pass over the extent, and the ring
-continues after it. What this removes is the ~420-550 ns a warm block's first
-touch costs past the lookup (the stage-1' number above): no per-block placement,
-no per-block pool move, no per-block cache maintenance — one copy of the words
-and one barrier for all of them. A block that cannot be restored — its page
-changed, its slots are gone, its mapping has no anchor — is left out, and its
-plan replays as before; nothing falls back on luck.
+this boot's mappings, guest addresses moved by the block's VA slide, host
+pointers naming the block's page moved by the physical page delta), fresh slot
+numbers written into the stubs and the slots' side state filled as placement
+fills it, and the exits re-chained exactly as placement chains them — same-page
+exits to blocks that are here now, the page units' links within their own
+segment, everything else left on its stub. Then one instruction-cache pass over
+the extent, and the ring continues after it. What this removes is the ~420-550 ns
+a warm block's first touch costs past the lookup (the stage-1' number above): no
+per-block placement, no per-block pool move, no per-block cache maintenance —
+one copy of the words and one barrier for all of them. A block that cannot be
+restored — its page changed, its slots are gone, its mapping has no anchor — is
+left out, and its plan replays as before; nothing falls back on luck. A user
+record whose app mapping is not up yet stays pending in the retained image
+(indexed by its in-page offset, flags and first-words fingerprint, record bytes
+84..87, image version 3); the first lookup of a block with those bytes at a new
+VA and physical page restores that record's native words at its recorded offset
+and chains it, under the translation lock, instead of replaying the plan. A
+record whose ring segment was evicted first, or whose build generation was
+flushed, is left to its plan.
 
 ### Deferred TLB acknowledgement, the async page pass, and fast device reads
 

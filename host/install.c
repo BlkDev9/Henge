@@ -72,6 +72,7 @@ static void *restore_thread(void *arg) {
 int hv_install_start(HvVirtioUsb *usb, const char *ipsw, const char *workdir, uint64_t ecid, HvInstallProgress cb,
                      void *user) {
     if (!usb) return -1;
+    g_result = 1;
     snprintf(g_ipsw, sizeof g_ipsw, "%s", ipsw);
     snprintf(g_cache, sizeof g_cache, "%s", workdir);
     /* A private usbmuxd on loopback; the restore tools find it through this. */
@@ -81,12 +82,19 @@ int hv_install_start(HvVirtioUsb *usb, const char *ipsw, const char *workdir, ui
     g_ecid = ecid;
     g_progress = cb;
     g_progress_user = user;
-    hv_libusb_shim_attach(usb);
     pthread_t t;
-    if (pthread_create(&t, NULL, mux_thread, NULL) != 0) return -1;
+    if (pthread_create(&t, NULL, mux_thread, NULL) != 0) {
+        g_result = -1;
+        return -1;
+    }
     pthread_detach(t);
     usleep(300000);
-    if (pthread_create(&t, NULL, restore_thread, NULL) != 0) return -1;
+    hv_libusb_shim_attach(usb);
+    if (pthread_create(&t, NULL, restore_thread, NULL) != 0) {
+        hv_libusb_shim_attach(NULL);
+        g_result = -1;
+        return -1;
+    }
     pthread_detach(t);
     return 0;
 }
