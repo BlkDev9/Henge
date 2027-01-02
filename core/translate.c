@@ -740,7 +740,14 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
         if (!was_cold) cold_on(e);
         link_here(e, site_at, was_cold);
         if (check) link_here(e, to_exit, was_cold);
-        put_exit_to(e, target); /* the fallback: leave the dispatcher at the target (also the exit_req path) */
+        /* The fallback runs every time a link is left unpatched (its target block is in another
+           JIT segment, or the linker did not reach it). Exiting straight to the dispatcher here
+           put every execution of such a branch through the dispatcher and refilled the branch
+           cache with a target that was already cached (the 2027-01-02 default-knobs log: 3.8M
+           entries/s at boot, 95-98% `cached target`, `chain fill` 0%). Look the target up in the
+           indirect-branch cache instead, as a slot-less branch does: a hit enters the block
+           directly and only a real miss reaches the dispatcher. */
+        put_xjump(e, target, 1);
         if (!was_cold) cold_off(e);
         if (e->nsite < MAX_OOL) {
             HvTransCacheSite *s = &e->site[e->nsite++];

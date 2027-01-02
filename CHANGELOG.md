@@ -6,6 +6,32 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### A page unit's unpatched link looks its target up in the branch cache instead of the dispatcher
+- **The 2027-01-02 default-knobs log was slow while the same build with the new knobs off was
+  smooth** (`henge.log` vs `henge 2.log`, build `004d8c2557e7`, Mac14,2, 3 CPUs, 2048 MB, 768 MB
+  JIT, `HV_PIN_MB=128`): boot ran `blocks 2.4-4.2M/s`, `entries` 95-98% `cached target` with
+  `chain fill` 0-3%, and `ijc fills 2.4-4.2M/s` into empty ways; the disabled-knobs run booted
+  at `blocks 0.20M/s` with `chain fill` 20-30%. The difference was `HV_UNIT`: a unit link is a
+  plain `B` patched only when its target block is in the link's own JIT segment, and any other
+  link keeps its cold fallback, which was written as `put_exit_to` — a direct dispatcher exit.
+  With multi-CPU/async placement each thread's 1 MB chunk sits in a different segment, so most
+  unit links were skipped and every execution of those branches went through the dispatcher,
+  where the target was already in the branch cache: the dispatcher then refilled the cache with
+  it and entered it again, millions of times a second (chains never formed, and the guest's
+  animations stuttered and app launches took about twice as long).
+- The cold fallback of a unit link is now the same indirect-branch-cache lookup a slot-less
+  branch uses (`put_xjump(e, target, 1)` in `core/translate.c`): an IJC hit branches straight
+  to the target block, a miss resolves or exits to the dispatcher once, and the cache fill makes
+  the next execution a hit. A cross-segment link stays correct (the segment can still be taken
+  back) and no longer pays a dispatcher round trip per execution.
+- The fallback is a cold `put_xjump`, so blocks with a unit site gain one pool entry and one
+  trampoline branch record; a plan from an older emitter must not replay, and the emitted words'
+  fingerprint in `hv_translate_emitter_stamp` changes with it (no format bump needed: the
+  emitter stamp is part of the cache fingerprint). Not built or booted in this session: a build
+  and the next default-knobs log are the check (`entries` should fall from millions/s with
+  `cached target` 98% and `chain fill` 0% to the older mix, and app launches should follow the
+  disabled-knobs run).
+
 ### The board's machine and CPUs are anonymous memory now, so the app's image stays under the dyld shared cache
 - **Builds #474 (`cc5ceaf`) and #475 (`f7b355d`) died at launch on iPadOS 18.1** (iPad Pro 11-inch
   M2, 8 GB, report from a tester): `EXC_CRASH (SIGABRT)`, `Termination Reason: DYLD 1 Library
