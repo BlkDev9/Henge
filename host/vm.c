@@ -14,6 +14,7 @@
 #include <sys/sysctl.h>
 #include <sys/ucontext.h>
 #include <stdio.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -34,9 +35,39 @@
 #include "native_touch.h"
 #include "share.h" /* the device's ask drives the panel's presence; its touches drive the panel's HID */
 
-static HvMachine m;
-static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
+/* The board's machine and CPUs are anonymous memory, not statics: their BSS sat in the
+   executable's __DATA, and with the 1843 MB JIT hold (henge-ios-jit.c) the image's preferred
+   end passed 0x180000000, where the arm64 dyld shared cache starts -- 0.3.5 builds 474 and
+   475 died at launch with "DYLD 1 Library missing / libz.1.dylib, no dyld cache" and the
+   snapshot note "dyld_process_snapshot_get_shared_cache failed" (the shared cache is the
+   library, and it could not be mapped under the image). Anonymous pages are lazily
+   zero-filled exactly as the BSS was, and cost the image nothing. Allocated once, page
+   aligned (HvCpu's return tables and TLB are 4096-aligned members), and never given back:
+   a boot frees the machine's own tables (hv_machine_free), the next one starts over in
+   the same boards. */
+static HvMachine *m;
+static HvCpu *cpus; /* the board takes them as an array */
 static int ncpus = 1;
+
+/* Reserve the board on first use: callers read the zeroed machine before a Mac is made
+   (the CLI's profiling, a restore's state), as they did with the statics. */
+static void board_reserve_once(void) {
+    size_t msz = sizeof(HvMachine), csz = sizeof(HvCpu) * HV_MAX_CPUS;
+    void *mp = mmap(NULL, msz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void *cp = mmap(NULL, csz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mp == MAP_FAILED || cp == MAP_FAILED) {
+        fprintf(stderr, "hengevm: cannot reserve the board (%zu + %zu MB)\n", msz >> 20, csz >> 20);
+        abort(); /* a launch without the boards cannot run a Mac at all */
+    }
+    m = mp, cpus = cp;
+}
+static void board_reserve(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, board_reserve_once);
+}
+/* Input arrives from any thread, before a Mac exists (the CLI's warm-up move, a touch while
+   the page is still open): the zeroed statics took it, so the board is reserved here too. */
+static HvMachine *board_m(void) { board_reserve(); return m; }
 static int pointer_mode = HV_POINTER_TRACKPAD;
 static HvVmapple board = {.ram_fd = -1};
 static _Atomic int input_stopping = 1;
@@ -86,9 +117,9 @@ static uint64_t paused_counter; /* the guest's virtual counter when its CPUs sto
 static int64_t paused_wall_ns;  /* and the wall clock then */
 static _Atomic int nudge_after_start; /* resumed: tell the guest someone is here as soon as it runs */
 
-HvMachine *hv_vm_machine(void) { return &m; }
+HvMachine *hv_vm_machine(void) { board_reserve(); return m; }
 HvVmapple *hv_vm_board(void) { return &board; }
-HvCpu *hv_vm_cpu(int index) { return index >= 0 && index < ncpus ? &cpus[index] : NULL; }
+HvCpu *hv_vm_cpu(int index) { board_reserve(); return index >= 0 && index < ncpus ? &cpus[index] : NULL; }
 int hv_vm_ncpus(void) { return ncpus; }
 
 /* The boot veil's "the guest isn't starting": say what the CPUs are doing, once per boot.
@@ -99,11 +130,11 @@ void hv_vm_note_stall(void) {
     if (told || !machine_created) return;
     told = 1;
     int on = 0;
-    for (int i = 0; i < m.ncpus; i++)
-        if (m.cpus[i] && !m.cpus[i]->off && !m.cpus[i]->halted) on++;
-    fprintf(stderr, "hengevm: stall: %d of %d CPUs on\n", on, m.ncpus);
-    for (int i = 0; i < m.ncpus; i++) {
-        HvCpu *c = m.cpus[i];
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i] && !m->cpus[i]->off && !m->cpus[i]->halted) on++;
+    fprintf(stderr, "hengevm: stall: %d of %d CPUs on\n", on, m->ncpus);
+    for (int i = 0; i < m->ncpus; i++) {
+        HvCpu *c = m->cpus[i];
         if (!c) continue;
         HvPerCpu *p = c->pc_state;
         fprintf(stderr, "  cpu %d: %s el%u pc %llx daif %llx halted %d in_wait %d irq %d excl %llx size %u val %llx x0 %llx x1 %llx\n",
@@ -116,7 +147,7 @@ void hv_vm_note_stall(void) {
             if (w.fsc) {
                 fprintf(stderr, "    monitored word at %llx: walk faulted (%x)\n", (unsigned long long)c->excl_addr, w.fsc);
             } else {
-                HvRam *r = hv_ram_lookup(&m, w.pa);
+                HvRam *r = hv_ram_lookup(m, w.pa);
                 uint64_t v = 0;
                 if (r && w.pa - r->pa + 8 <= r->size) memcpy(&v, r->host + (w.pa - r->pa), 8);
                 fprintf(stderr, "    monitored word at %llx (pa %llx) = %llx\n", (unsigned long long)c->excl_addr,
@@ -291,11 +322,11 @@ static struct sigaction prior_ill, prior_bus, prior_segv;
 /* Where a host address is in the machine's RAM, for the crash handler: "ram 1
    +1a0 (pa ...)" or "not in ram". */
 static const char *host_where(uint64_t p, char *buf, size_t n) {
-    for (int r = 0; r < m.nram; r++) {
-        uint64_t base = (uint64_t)(uintptr_t)m.ram[r].host;
-        if (p >= base && p - base < m.ram[r].size) {
+    for (int r = 0; r < m->nram; r++) {
+        uint64_t base = (uint64_t)(uintptr_t)m->ram[r].host;
+        if (p >= base && p - base < m->ram[r].size) {
             snprintf(buf, n, "ram %d +%llx (pa %llx)", r, (unsigned long long)(p - base),
-                     (unsigned long long)(m.ram[r].pa + (p - base)));
+                     (unsigned long long)(m->ram[r].pa + (p - base)));
             return buf;
         }
     }
@@ -305,8 +336,8 @@ static const char *host_where(uint64_t p, char *buf, size_t n) {
 
 static void on_ill(int sig, siginfo_t *info, void *ctx) {
     ucontext_t *uc = ctx;
-    uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m.jit.base, size = (uint64_t)m.jit.capacity * 4;
-    uint64_t used = (uint64_t)hv_jit_extent(&m.jit) * 4;
+    uint64_t pc = uc->uc_mcontext->__ss.__pc, rx = (uint64_t)(uintptr_t)m->jit.base, size = (uint64_t)m->jit.capacity * 4;
+    uint64_t used = (uint64_t)hv_jit_extent(&m->jit) * 4;
     int in_rx = pc >= rx && pc < rx + size;
     int fetch = (uint64_t)(uintptr_t)info->si_addr == pc;
     uint32_t esr = uc->uc_mcontext->__es.__esr;
@@ -359,7 +390,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
     if (sig == SIGILL || in_rx || fetch) {
         fprintf(stderr, "hengevm: signal %d in translated code: pc %llx (rx %llx size %llx used %llx, pc is rx%+lld), full flushes %llu, evictions %llu, lr %llx, addr %p\n",
                 sig, (unsigned long long)pc, (unsigned long long)rx, (unsigned long long)size, (unsigned long long)used, (long long)(pc - rx),
-                (unsigned long long)m.stats.block_flushes, (unsigned long long)m.stats.evictions, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
+                (unsigned long long)m->stats.block_flushes, (unsigned long long)m->stats.evictions, (unsigned long long)uc->uc_mcontext->__ss.__lr, info->si_addr);
         for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%llx%c", i, (unsigned long long)uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? '\n' : ' ');
         fprintf(stderr, "\n");
         {
@@ -372,28 +403,28 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                     host_where(uc->uc_mcontext->__ss.__x[7], w4, sizeof w4),
                     host_where(uc->uc_mcontext->__ss.__x[15], w5, sizeof w5));
             fprintf(stderr, "  ram regions:");
-            for (int r = 0; r < m.nram; r++)
-                fprintf(stderr, " [%d] pa %llx size %llx host %llx", r, (unsigned long long)m.ram[r].pa,
-                        (unsigned long long)m.ram[r].size, (unsigned long long)(uintptr_t)m.ram[r].host);
+            for (int r = 0; r < m->nram; r++)
+                fprintf(stderr, " [%d] pa %llx size %llx host %llx", r, (unsigned long long)m->ram[r].pa,
+                        (unsigned long long)m->ram[r].size, (unsigned long long)(uintptr_t)m->ram[r].host);
             fprintf(stderr, "\n");
         }
         fprintf(stderr, "jit: evict seg %u state %d, ring %u x %zu words (%llu bytes), used %zu end %zu wrapped %d fill seg %u, seq %u moved %llu, blocks %d\n",
-                m.evict_seg, m.evict_state, m.jit.nseg, m.jit.seg_words,
-                (unsigned long long)((uint64_t)m.jit.seg_words * m.jit.nseg * 4), m.jit.used, m.jit.end,
-                m.jit.wrapped, m.jit.fill_seg, m.jit.evict_seq, (unsigned long long)m.jit.evict_moved, m.nblocks);
+                m->evict_seg, m->evict_state, m->jit.nseg, m->jit.seg_words,
+                (unsigned long long)((uint64_t)m->jit.seg_words * m->jit.nseg * 4), m->jit.used, m->jit.end,
+                m->jit.wrapped, m->jit.fill_seg, m->jit.evict_seq, (unsigned long long)m->jit.evict_moved, m->nblocks);
         fprintf(stderr, "  eviction: scan %u/%u done %d, list %u/%u, slots %u/%u, resume %llu; pc is seg %u",
-                m.evict_scan_at, m.evict_scan_n, m.evict_scan_done, m.evict_inc_at, m.evict_inc_n,
-                m.evict_slots_at, m.evict_slots_n, (unsigned long long)m.evict_resume_at,
-                hv_jit_seg_of(&m, (const uint32_t *)(uintptr_t)pc));
-        if (in_rx && m.jit.seg_words) {
-            uint64_t segb = (uint64_t)m.jit.seg_words * 4, off = pc - rx;
+                m->evict_scan_at, m->evict_scan_n, m->evict_scan_done, m->evict_inc_at, m->evict_inc_n,
+                m->evict_slots_at, m->evict_slots_n, (unsigned long long)m->evict_resume_at,
+                hv_jit_seg_of(m, (const uint32_t *)(uintptr_t)pc));
+        if (in_rx && m->jit.seg_words) {
+            uint64_t segb = (uint64_t)m->jit.seg_words * 4, off = pc - rx;
             fprintf(stderr, " (offset +%llx, chunk %llu +%llx)", (unsigned long long)(off % segb),
                     (unsigned long long)((off % segb) >> 20), (unsigned long long)((off % segb) & 0xfffff));
         }
         fprintf(stderr, "\n  ring slots (slot:segment/epoch/used):");
-        for (uint32_t k = 0; k < m.jit.nseg && k < HV_JIT_MAX_SEGS; k++) {
-            uint32_t s2 = m.jit.seg_map[k];
-            fprintf(stderr, " %u:%u/%u/%u", k, s2, m.jit.seg_epoch[s2], m.jit.seg_used[s2]);
+        for (uint32_t k = 0; k < m->jit.nseg && k < HV_JIT_MAX_SEGS; k++) {
+            uint32_t s2 = m->jit.seg_map[k];
+            fprintf(stderr, " %u:%u/%u/%u", k, s2, m->jit.seg_epoch[s2], m->jit.seg_used[s2]);
         }
         fprintf(stderr, "\n");
         int ci = -1;
@@ -507,7 +538,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                         if (w.fsc) {
                             fprintf(stderr, "    a walk now: fsc %x (no mapping)\n", w.fsc);
                         } else {
-                            HvRam *ram = hv_ram_lookup(&m, w.pa);
+                            HvRam *ram = hv_ram_lookup(m, w.pa);
                             uint64_t host = ram ? (uint64_t)(uintptr_t)(ram->host + (w.pa - ram->pa)) : 0;
                             fprintf(stderr, "    a walk now: pa %llx -> host %llx %s\n", (unsigned long long)w.pa,
                                     (unsigned long long)host, ram ? host_where(host, wb, sizeof wb) : "not in ram");
@@ -590,7 +621,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                     (unsigned long long)cpus[i].last_stub, (unsigned long long)cpus[i].helper_ret,
                     (unsigned long long)cpus[i].refill_ret);
         { /* Which translated block owns the code it is running (its slow path may run past its end). */
-            HvBlock *blk = hv_block_at(&m, (uint32_t *)(uintptr_t)pc);
+            HvBlock *blk = hv_block_at(m, (uint32_t *)(uintptr_t)pc);
             if (blk) fprintf(stderr, "  owning block: va %llx flags %x, %u insns, gen %u, code at rx+%llx, pc is rx%+lld into it\n",
                              (unsigned long long)blk->va, blk->flags, blk->ninsns, blk->jit_gen,
                              (unsigned long long)((uint64_t)(uintptr_t)blk->code - rx), (long long)((int64_t)(pc - (uint64_t)(uintptr_t)blk->code)));
@@ -607,7 +638,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
         { /* x15 after a chained exit's check: the literal it loaded. Which exits, and where do they go now? */
             uint64_t x15 = uc->uc_mcontext->__ss.__x[15];
             const uint32_t *w15 = (const uint32_t *)(uintptr_t)rx;
-            uint64_t n15 = used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
+            uint64_t n15 = used / 4 < m->jit.capacity ? used / 4 : m->jit.capacity;
             int shown = 0;
             for (uint64_t k = 0; k + 8 < n15 && shown < 12; k++) {
                 if ((w15[k] & 0xff00001fu) != 0x5800000fu) continue; /* ldr x15, literal */
@@ -628,7 +659,7 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
              the words a slow path ran past are literal-pool data within it. */
             const uint32_t *w = (const uint32_t *)(uintptr_t)rx;
             int found = 0;
-            uint64_t words = used / 4 < m.jit.capacity ? used / 4 : m.jit.capacity;
+            uint64_t words = used / 4 < m->jit.capacity ? used / 4 : m->jit.capacity;
             for (uint64_t k = 0; k < words && found < 8; k++) {
                 uint32_t i = w[k];
                 int64_t off;
@@ -646,20 +677,20 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
             if (!found) fprintf(stderr, "  no direct branch in %llu MB of code leads there\n", (unsigned long long)(used >> 20));
             /* Which slot holds it, or names code in its chunk or its page? */
             {
-                uint32_t lim = m.nslots < m.max_slots ? m.nslots : m.max_slots;
+                uint32_t lim = m->nslots < m->max_slots ? m->nslots : m->max_slots;
                 uint64_t chunk = pc & ~(uint64_t)0xfffffull, page = pc & ~(uint64_t)0x3fffull;
                 int same = 0, near = 0;
-                for (uint32_t k = 0; m.slots && k < lim; k++) {
-                    uint64_t v = (uint64_t)(uintptr_t)hv_slot_dec(&m, m.slots[k]);
+                for (uint32_t k = 0; m->slots && k < lim; k++) {
+                    uint64_t v = (uint64_t)(uintptr_t)hv_slot_dec(m, m->slots[k]);
                     if (!v) continue;
                     if (v == pc) fprintf(stderr, "  chain slot %u holds it\n", k);
                     if (near < 8 && v >= chunk && v < chunk + 0x100000) {
-                        const uint32_t *ss = hv_slot_dec(&m, m.slot_site[k]), *st = hv_slot_dec(&m, m.slot_stub[k]);
+                        const uint32_t *ss = hv_slot_dec(m, m->slot_site[k]), *st = hv_slot_dec(m, m->slot_stub[k]);
                         fprintf(stderr, "  chain slot %u names rx+%llx%s (tseg %x, site rx%+lld, stub rx%+lld, xa %llx)\n", k,
                                 (unsigned long long)(v - rx), v >= page && v < page + 0x4000 ? ", same page" : "",
-                                m.slot_tseg[k],
+                                m->slot_tseg[k],
                                 ss ? (long long)((intptr_t)ss - (intptr_t)rx) : -1,
-                                st ? (long long)((intptr_t)st - (intptr_t)rx) : -1, (unsigned long long)m.slot_xa[k]);
+                                st ? (long long)((intptr_t)st - (intptr_t)rx) : -1, (unsigned long long)m->slot_xa[k]);
                         near++;
                     }
                     if (v >= page && v < page + 0x4000) same++;
@@ -670,17 +701,17 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                so a slot that still names a block of a segment taken back and filled again leads into another
                block's middle (its first word is then no block entry). */
             {
-                uint32_t lim = m.nslots < m.max_slots ? m.nslots : m.max_slots;
+                uint32_t lim = m->nslots < m->max_slots ? m->nslots : m->max_slots;
                 uint64_t landing = uc->uc_mcontext->__ss.__x[15];
-                if (m.slots && landing && landing != pc && landing >= rx && landing < rx + size) {
+                if (m->slots && landing && landing != pc && landing >= rx && landing < rx + size) {
                     int shown = 0;
                     for (uint32_t k = 0; k < lim && shown < 8; k++)
-                        if ((uint64_t)(uintptr_t)hv_slot_dec(&m, m.slots[k]) == landing) {
-                            const uint32_t *site = hv_slot_dec(&m, m.slot_site[k]), *stub = hv_slot_dec(&m, m.slot_stub[k]);
+                        if ((uint64_t)(uintptr_t)hv_slot_dec(m, m->slots[k]) == landing) {
+                            const uint32_t *site = hv_slot_dec(m, m->slot_site[k]), *stub = hv_slot_dec(m, m->slot_stub[k]);
                             fprintf(stderr, "  chain slot %u holds x15 (%llx): tseg %x, site rx%+lld, stub rx%+lld, xa %llx\n", k,
-                                    (unsigned long long)landing, m.slot_tseg[k],
+                                    (unsigned long long)landing, m->slot_tseg[k],
                                     site ? (long long)((intptr_t)site - (intptr_t)rx) : -1,
-                                    stub ? (long long)((intptr_t)stub - (intptr_t)rx) : -1, (unsigned long long)m.slot_xa[k]);
+                                    stub ? (long long)((intptr_t)stub - (intptr_t)rx) : -1, (unsigned long long)m->slot_xa[k]);
                             shown++;
                         }
                 }
@@ -689,14 +720,14 @@ static void on_ill(int sig, siginfo_t *info, void *ctx) {
                would then be no block entry, and the code before pc the tail of whatever translation lives there
                now (the one that was entered is the block whose start a slot names, never the middle). */
             if (in_rx) {
-                uint32_t lim = m.nslots < m.max_slots ? m.nslots : m.max_slots;
+                uint32_t lim = m->nslots < m->max_slots ? m->nslots : m->max_slots;
                 int shown = 0;
-                for (uint32_t k = 0; m.slots && k < lim && shown < 8; k++) {
-                    uint64_t v = (uint64_t)(uintptr_t)hv_slot_dec(&m, m.slots[k]);
+                for (uint32_t k = 0; m->slots && k < lim && shown < 8; k++) {
+                    uint64_t v = (uint64_t)(uintptr_t)hv_slot_dec(m, m->slots[k]);
                     if (!v || v < pc - 0x40 || v > pc) continue;
-                    const uint32_t *site = hv_slot_dec(&m, m.slot_site[k]), *stub = hv_slot_dec(&m, m.slot_stub[k]);
+                    const uint32_t *site = hv_slot_dec(m, m->slot_site[k]), *stub = hv_slot_dec(m, m->slot_stub[k]);
                     fprintf(stderr, "  chain slot %u names rx%+lld, %lld before pc: tseg %x, site rx%+lld, stub rx%+lld\n", k,
-                            (long long)((intptr_t)v - (intptr_t)rx), (long long)((intptr_t)pc - (intptr_t)v), m.slot_tseg[k],
+                            (long long)((intptr_t)v - (intptr_t)rx), (long long)((intptr_t)pc - (intptr_t)v), m->slot_tseg[k],
                             site ? (long long)((intptr_t)site - (intptr_t)rx) : -1,
                             stub ? (long long)((intptr_t)stub - (intptr_t)rx) : -1);
                     shown++;
@@ -800,10 +831,10 @@ void hv_vm_trans_cache_save(void) {
     if (!machine_created) return;
     /* The machine's own path, read at its init: the settings' unsetenv cannot pull
        the environment out from under a save that is running. */
-    const char *path = m.trans_cache_path;
+    const char *path = m->trans_cache_path;
     if (!path) return;
     pthread_mutex_lock(&cache_save_mu);
-    if (cache_available) hv_machine_trans_cache_save(&m, path, 0); /* the guest runs: no image walk (core/machine.c) */
+    if (cache_available) hv_machine_trans_cache_save(m, path, 0); /* the guest runs: no image walk (core/machine.c) */
     pthread_mutex_unlock(&cache_save_mu);
 }
 
@@ -835,9 +866,9 @@ static void *cache_loop(void *unused) {
 static void start_cache_saver(void) {
     cache_stopped = 0;
     pthread_mutex_lock(&cache_save_mu);
-    cache_available = m.trans_cache.recording;
+    cache_available = m->trans_cache.recording;
     pthread_mutex_unlock(&cache_save_mu);
-    cache_started = m.trans_cache.recording && pthread_create(&cache_thread, NULL, cache_loop, NULL) == 0;
+    cache_started = m->trans_cache.recording && pthread_create(&cache_thread, NULL, cache_loop, NULL) == 0;
 }
 
 static void stop_cache_saver(void) {
@@ -851,6 +882,7 @@ static void stop_cache_saver(void) {
 }
 
 int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
+    board_reserve();
     if (machine_created) return fail(err, errlen, "The previous machine has not been released.");
     if (primary_started) {
         pthread_join(primary_thread, NULL);
@@ -875,13 +907,13 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
         return fail(err, errlen, "Cannot open the auxiliary storage.");
     size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
-    int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
+    int r = c->jit_rx ? hv_machine_init_jit(m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(m, jit);
     if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
-    m.log = c->log;
-    m.gen_checks = getenv("HV_JIT_POISON") != NULL;
-    if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
+    m->log = c->log;
+    m->gen_checks = getenv("HV_JIT_POISON") != NULL;
+    if (getenv("HV_SLOW_MEM")) m->slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
-    m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
+    m->big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
     /* The identity this Mac reports (devices/platform.c): a Mac Apple shipped, in the ten-character
        serial form, with the board serial, UUID, model number and ROM that go with it, all from the
        ECID. The NIC reports the same address the ROM does, so the two cannot disagree. */
@@ -944,7 +976,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
                 id.rom[0], id.rom[1], id.rom[2], id.rom[3], id.rom[4], id.rom[5],
                 c->installer ? " (an install keeps the firmware's own in the tree)" : "");
     }
-    if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
+    if (hv_vmapple_create(&board, m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
     if (board.usb) hv_xhci_set_pointer_mode(board.usb, pointer_mode);
     touch_native = 0; /* a new controller starts on the absolute-pointer face */
@@ -961,7 +993,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         hv_share_touchbar_touch_sink(NULL, NULL);
     }
     hv_vmapple_reset_cpu(&board);
-    hv_legacy_vmm_configure(&m); /* account compatibility: on for every guest the policy knows */
+    hv_legacy_vmm_configure(m); /* account compatibility: on for every guest the policy knows */
     hv_dt_fixup_set_identity(c->installer ? NULL : &id); /* the tree's own properties, if it has them */
     hv_dt_fixup_set_display_identity(!c->omit_display_identity); /* the Mac's display identity switch */
     hv_dt_fixup_set_display_corner(c->display_corner); /* the device's screen corners */
@@ -998,10 +1030,10 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, product_name, model_id, soc_name, board_id);
     if (dt_fixup_on) {
         hv_dt_fixup_run();
-        m.on_kernel_entry = on_kernel_entry;
+        m->on_kernel_entry = on_kernel_entry;
     }
     if (board.net && !c->no_net) {
-        if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
+        if (hv_net_attach(m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
         else net_on = 1;
     }
     sound_on = board.snd && !c->no_sound;
@@ -1058,13 +1090,13 @@ void hv_vm_destroy(void) {
     stop_cache_saver();
     /* Before the board unmaps the guest RAM: the placed-code image reads each block's page to check
        it against the plan, so it cannot be written once vmapple_destroy has unmap'ed it. */
-    hv_machine_trans_cache_save(&m, m.trans_cache_path, 1);
-    m.trans_cache_saved = 1;
+    hv_machine_trans_cache_save(m, m->trans_cache_path, 1);
+    m->trans_cache_saved = 1;
     hv_vmapple_destroy(&board);
     hv_disk_close(&disk);
     hv_disk_close(&aux);
-    hv_machine_free(&m); /* the cache was written above, with RAM still mapped */
-    memset(cpus, 0, sizeof cpus);
+    hv_machine_free(m); /* the cache was written above, with RAM still mapped */
+    memset(cpus, 0, sizeof(HvCpu) * HV_MAX_CPUS);
     ncpus = 0;
     boot_args_offset = 0;
     boot_last_scan = 0;
@@ -1079,7 +1111,7 @@ int hv_vm_legacy_identity(void) { return legacy_identity; }
 
 static int any_cpu_active(void) {
     for (int i = 0; i < ncpus; i++)
-        if (__atomic_load_n(&m.percpu[i].active, __ATOMIC_SEQ_CST)) return 1;
+        if (__atomic_load_n(&m->percpu[i].active, __ATOMIC_SEQ_CST)) return 1;
     return 0;
 }
 
@@ -1163,12 +1195,12 @@ static void *kicker_thread(void *unused) {
                not reached an exit would otherwise wait for the fourth. */
             uint64_t now = mach_absolute_time();
             int sample = !(++kicks & 3);
-            hv_machine_kick_cpu(&m, 0);
-            for (int i = 1; i < m.ncpus; i++) {
-                HvCpu *c = m.cpus[i];
+            hv_machine_kick_cpu(m, 0);
+            for (int i = 1; i < m->ncpus; i++) {
+                HvCpu *c = m->cpus[i];
                 if (c && (sample || (__atomic_load_n(&c->timer_due, __ATOMIC_RELAXED) &&
                                      now >= __atomic_load_n(&c->timer_due, __ATOMIC_RELAXED))))
-                    hv_machine_kick_cpu(&m, i);
+                    hv_machine_kick_cpu(m, i);
             }
             /* Which guest processes and QoS the CPUs run: --stats, the efficiency cores'
                load (HvQos), and the login screen's search. The sampler is what runs
@@ -1178,9 +1210,9 @@ static void *kicker_thread(void *unused) {
                knobs off (HV_STATS's default is 0 now, and HV_EFFICIENCY is off on iOS).
                Seen and gone together, the walk inside is done and a boot with both knobs
                off pays for the sampler no longer. */
-            int login_resolved = __atomic_load_n(&m.login_screen_seen, __ATOMIC_RELAXED) &&
-                                 __atomic_load_n(&m.login_gone, __ATOMIC_RELAXED);
-            if ((m.stats_interval || m.qos.on || !login_resolved) && sample) hv_proc_sample_all(&m);
+            int login_resolved = __atomic_load_n(&m->login_screen_seen, __ATOMIC_RELAXED) &&
+                                 __atomic_load_n(&m->login_gone, __ATOMIC_RELAXED);
+            if ((m->stats_interval || m->qos.on || !login_resolved) && sample) hv_proc_sample_all(m);
         }
     }
     return NULL;
@@ -1292,15 +1324,15 @@ void hv_vm_link_flap(void) {
     if (!machine_created || !board.net) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (!machine_created || !board.net || hv_vm_paused()) return;
-        hv_dev_lock(&m);
+        hv_dev_lock(m);
         hv_virtio_net_set_link(board.net, 0);
-        hv_dev_unlock(&m);
+        hv_dev_unlock(m);
         fprintf(stderr, "hengevm: network link down (after a resume)\n");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             if (!machine_created || !board.net) return;
-            hv_dev_lock(&m);
+            hv_dev_lock(m);
             hv_virtio_net_set_link(board.net, 1);
-            hv_dev_unlock(&m);
+            hv_dev_unlock(m);
             fprintf(stderr, "hengevm: network link up\n");
         });
     });
@@ -1347,7 +1379,7 @@ int hv_vm_finish_pause(void) {
     kicker_started = 0;
     memset(secondary_started, 0, sizeof secondary_started);
     if (!all_saving()) return -1;
-    paused_counter = hv_counter() - m.cntvoff;
+    paused_counter = hv_counter() - m->cntvoff;
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     paused_wall_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
@@ -1355,9 +1387,9 @@ int hv_vm_finish_pause(void) {
     hv_virtio_blk_stop(board.aux_blk);
     if (sound_on) hv_audio_detach(); /* the host's player stops; the stream's state stays in the device */
     hv_pvg_lite_quiesce(board.pvg);
-    hv_dev_lock(&m);
+    hv_dev_lock(m);
     int idle = hv_virtio_blk_idle(board.root_blk) && hv_virtio_blk_idle(board.aux_blk);
-    hv_dev_unlock(&m);
+    hv_dev_unlock(m);
     if (!idle) fprintf(stderr, "hengevm: pause: disk requests still in flight; it cannot be saved like this\n");
     pause_clean = idle;
     hv_vm_flush_disks();
@@ -1398,7 +1430,7 @@ int hv_vm_pause(void) {
     pause_state = 1;
     pthread_mutex_unlock(&pause_mu);
     atomic_store(&input_stopping, 1);
-    hv_machine_halt(&m, HV_HALT_SAVE);
+    hv_machine_halt(m, HV_HALT_SAVE);
     pthread_mutex_lock(&pause_mu);
     while (pause_state == 1) pthread_cond_wait(&pause_cv, &pause_mu);
     int r = pause_state == 2 ? 0 : -1;
@@ -1422,9 +1454,9 @@ int hv_vm_continue(void) {
         pthread_join(primary_thread, NULL);
         primary_started = 0;
     }
-    m.cntvoff = hv_counter() - hv_vm_resume_counter(paused_counter, paused_wall_ns);
+    m->cntvoff = hv_counter() - hv_vm_resume_counter(paused_counter, paused_wall_ns);
     for (int i = 0; i < ncpus; i++) {
-        cpus[i].cntvoff = m.cntvoff;
+        cpus[i].cntvoff = m->cntvoff;
         atomic_store(&cpus[i].halted, HV_HALT_NONE);
     }
     hv_virtio_blk_start(board.root_blk);
@@ -1451,7 +1483,7 @@ static void *cpu0_thread(void *unused) {
     pthread_mutex_unlock(&pause_mu);
     /* Finish CPU activity before flushing or telling the UI the Mac stopped.
        CPU 0 can also leave for a fatal execution error. */
-    hv_machine_halt(&m, HV_HALT_HOST);
+    hv_machine_halt(m, HV_HALT_HOST);
     stop_kicker();
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
@@ -1482,7 +1514,7 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
-    m.cpu_became_active = wake_kicker;
+    m->cpu_became_active = wake_kicker;
     atomic_store(&kicker_stopped, 0);
     /* Publish all join handles before CPU 0 can reach its exit callback. */
     for (int i = 1; i < ncpus; i++) {
@@ -1500,7 +1532,7 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
     return 0;
 failed:
     pthread_attr_destroy(&attr);
-    hv_machine_halt(&m, HV_HALT_HOST);
+    hv_machine_halt(m, HV_HALT_HOST);
     stop_kicker();
     for (int i = 1; i < ncpus; i++)
         if (secondary_started[i]) pthread_join(secondary_threads[i], NULL);
@@ -1511,7 +1543,7 @@ failed:
 }
 
 void hv_vm_stop(void) {
-    hv_machine_halt(&m, HV_HALT_HOST);
+    hv_machine_halt(m, HV_HALT_HOST);
 }
 
 /* macOS's virtio mouse driver drops BTN_RIGHT, so the right button is a Control-click, with the right
@@ -1552,13 +1584,13 @@ static void rctrl_hold(int *owner, int down) {
 }
 
 void hv_vm_key(uint16_t code, int down) {
-    hv_qos_input(&m);
+    hv_qos_input(board_m());
     if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key_linux(board.usb, code, down);
 }
 
 void hv_vm_key_hid(uint8_t usage, int down) {
-    hv_qos_input(&m);
+    hv_qos_input(board_m());
     if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key(board.usb, usage, down);
 }
@@ -1591,7 +1623,7 @@ void hv_vm_cursor_refresh(void) {
 }
 
 void hv_vm_mouse_move(int dx, int dy) {
-    hv_qos_pointer(&m);
+    hv_qos_pointer(board_m());
     hv_vm_cursor_source(0);
     int64_t packed = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, move_now);
@@ -1611,17 +1643,17 @@ int hv_vm_power_button(void) {
     if (!machine_created || !board.gpio || !machine_running) return -1;
     /* From here a debugger trap is a panic during an asked-for shutdown: the guest trap gives up in
        repeats instead of dozens (exception.c), so the power-off the user asked for finishes. */
-    hv_machine_power_off_asked(&m);
-    hv_dev_lock(&m);
+    hv_machine_power_off_asked(m);
+    hv_dev_lock(m);
     hv_pl061_set_input(board.gpio, 3, 1);
     hv_pl061_set_input(board.gpio, 6, 1);
-    hv_dev_unlock(&m);
+    hv_dev_unlock(m);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (!machine_created || !board.gpio || !machine_running) return;
-        hv_dev_lock(&m);
+        hv_dev_lock(m);
         hv_pl061_set_input(board.gpio, 3, 0);
         hv_pl061_set_input(board.gpio, 6, 0);
-        hv_dev_unlock(&m);
+        hv_dev_unlock(m);
     });
     /* The press only asks. At the desktop macOS answers a short power-button press with its own
        "Are you sure you want to shut down your computer now?" dialog (LoginWindow's, Shut Down
@@ -1683,7 +1715,7 @@ static void button_now(void *ctx) {
 }
 
 void hv_vm_mouse_button(int button, int down) {
-    hv_qos_input(&m);
+    hv_qos_input(board_m());
     if (button < 0 || button > 2) return;
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)(button << 1 | !!down), button_now);
 }
@@ -1704,7 +1736,7 @@ static void wheel_now(void *ctx) {
     wheel((uint16_t)(packed & 0xffff), (int32_t)(packed >> 32));
 }
 static void wheel_async(uint16_t axis, int amount) {
-    hv_qos_input(&m);
+    hv_qos_input(board_m());
     int64_t packed = (int64_t)((uint64_t)(uint32_t)amount << 32 | axis);
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, wheel_now);
 }
@@ -1712,7 +1744,7 @@ void hv_vm_mouse_wheel(int dy) { wheel_async(HV_REL_WHEEL, dy); }
 void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_scroll_step(int dx, int dy) {
-    hv_qos_input(&m);
+    hv_qos_input(board_m());
     hv_vm_cursor_source(0);
     /* In touch screen mode a vertical wheel notch rides the touch screen's own absolute-mouse
        face, at the place the guest's pointer already is (its display page), so the Mac scrolls
@@ -1753,7 +1785,7 @@ void hv_vm_set_pointer_mode(int mode) {
 int hv_vm_pointer_mode(void) { return pointer_mode; }
 
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
-    hv_qos_input(&m);
+    hv_qos_input(board_m());
     if (pointer_mode == HV_POINTER_TOUCHSCREEN) hv_vm_cursor_source(1);
     int max_x = HV_TP_SENSOR_X, max_y = HV_TP_SENSOR_Y;
     if (pointer_mode == HV_POINTER_TOUCHSCREEN) max_x = max_y = 32767;
@@ -1767,18 +1799,18 @@ void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
 void hv_vm_touch_frame(uint32_t ts_ms) { hv_xhci_touch_frame(board.usb, ts_ms); }
 
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
-    hv_qos_input(&m);
+    hv_qos_input(board_m());
     if (pointer_mode != HV_POINTER_TOUCHSCREEN) hv_vm_cursor_source(0);
     hv_xhci_scroll_pair(board.usb, id, phase, left, right, y, ts_ms);
 }
 
 void hv_vm_touch_button(int down) {
-    hv_qos_input(&m);
+    hv_qos_input(board_m());
     hv_xhci_touch_button(board.usb, down);
 }
 
 void hv_vm_pointer_at(double x, double y) {
-    hv_qos_pointer(&m);
+    hv_qos_pointer(board_m());
     hv_xhci_pointer(board.usb, (int)(x * HV_PTR_MAX + 0.5), (int)(y * HV_PTR_MAX + 0.5));
 }
 

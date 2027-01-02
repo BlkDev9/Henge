@@ -6,6 +6,49 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### The board's machine and CPUs are anonymous memory now, so the app's image stays under the dyld shared cache
+- **Builds #474 (`cc5ceaf`) and #475 (`f7b355d`) died at launch on iPadOS 18.1** (iPad Pro 11-inch
+  M2, 8 GB, report from a tester): `EXC_CRASH (SIGABRT)`, `Termination Reason: DYLD 1 Library
+  missing`, `Library not loaded: /usr/lib/libz.1.dylib`, `Reason: no such file, no dyld cache`,
+  with the note `dyld_process_snapshot_get_shared_cache failed`, twice over including after a
+  reboot, while #462 (`2c1e4b5`) had launched. The libz line is the consequence, not the cause:
+  dyld could not map the shared cache at all, so every cached library was missing at once.
+- **The tester's Mach-O comparison says why**: `__DATA` grew from 1938.92 MiB in #462 to
+  2069.36 MiB in #474, so the executable's preferred end moved from `0x179fc4000` to
+  `0x1822c8000` -- past `0x180000000`, where the arm64 dyld shared region starts, before any
+  ASLR. The BSS symbols put the growth where the code has it: `g_jit_reserve` (the 1843 MB
+  low-address hold the debugger's JIT allocation lands in, `ios/Henge/Native/henge-ios-jit.c`)
+  is unchanged, while the static `cpus` array grew from about 58 MiB to about 170 MiB
+  (`HvCpu`'s TLB tables, ASID logs and return-table generations -- 0ba1e51's efficiency-core
+  and address-space work grew each CPU) and the static `HvMachine` grew with it.
+- **The board's machine and CPUs are anonymous memory now** (`host/vm.c`): `m` and `cpus` are
+  pointers into one `mmap` `MAP_ANON` block each, reserved on first use (`board_reserve`) and
+  never freed -- a boot frees the machine's own tables, the next one starts over in the same
+  boards, and callers that read the zeroed machine before a Mac is made still see zeros.
+  Anonymous pages are lazily zero-filled exactly as the BSS was, so the memory cost and the
+  boot's touch pattern are unchanged; what changes is that about 230 MiB no longer sit in the
+  executable's `__DATA`, and the image's preferred end is back under the shared region with
+  about 150 MiB of headroom. The 1843 MB hold stays, so the 1.8 GB code cache choice keeps
+  working; if a future build ever needs more headroom, shrinking it to 1536 MB (and taking the
+  1.8 GB choice out of Settings) is the next lever.
+- Verified by building the engine for iOS and the `test_vm_lifecycle` test on the build Mac;
+  a launch on an iPadOS 18.1 device is the check.
+
+### The image's conditional-branch patch writes through the writable alias, so the iOS restore stops crashing
+- **The 2027-01-01 log on build `5245194ec500` (iPad16,3, 3 CPUs, 1024 MB JIT region, `HV_PIN_MB=128`,
+  `HV_JIT_IMAGE=1`)** died right after `trans cache: this boot's text anchor is ...; plans in the arena,
+  replayed at this boot's addresses`: `exception: esr 9200004f (EC 24: data abort, lower EL, DFSC f,
+  write), far 13cba8d20, si_code 1`. `0x13cba8d20` sits inside the 1 GB JIT region (rx base
+  `0x103298000`), in its pinned tier, and DFSC `f` is a permission fault on a write: on iOS `r->base`
+  is the read-only executable alias, and the restore's chain pass called `hv_branch_retarget()` on a
+  conditional-branch site's word directly (`core/jit_image.c`), which stores through the pointer --
+  every other restore write goes through `img_write()` to `base + rw_diff`. The `has_cond` site of
+  a restored block whose target is in reach patched that way, so a boot with a placed-code image
+  crashed at the text anchor's stop-the-world before the guest ran.
+- The word is built in a local (`hv_branch_retarget(&insn, ...)`) and written with `img_write` now.
+  `test_jit_image` (all cases, lookups through the writable alias) and `test_trans_cache` pass; the
+  restore path on a split mapping is not runnable here, so the device boot is the check.
+
 ### A stop's save no longer holds the next start past its watchdog, and an unchanged cache is not rewritten
 - **The field log's second boot (`henge-native.log`, build `2cdc6d69edec`, `HV_TRANS_CACHE=1.5 GB`,
   `HV_TRANS_CACHE_SPILL_MB=512`, `HV_PIN_MB=512`, 768 MB JIT, `HV_JIT_IMAGE=1`)** had "forcing the

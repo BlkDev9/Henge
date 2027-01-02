@@ -1171,11 +1171,6 @@ private struct HomeHeader: View {
     @State private var commitCopied = false
     @State private var commitHide: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Whether the page is at its rest scale and visible. The page scales out of rest for
-    /// a session's sake — the settle's hold, the flights' 0.96 — and a reading taken
-    /// mid-scale is a phantom scroll: it pins the title and grows the header while the
-    /// page is flying, which is what made the title vanish a frame into a start.
-    @Environment(\.deskPageResting) private var resting
 
     var body: some View {
         let collapsed: CGFloat = headerPinned ? 1 : 0
@@ -1272,8 +1267,6 @@ private struct HomeHeader: View {
             }
         }
         .onPreferenceChange(HomeHeaderKey.self) { info in
-            // A reading is only true at rest: mid-scale it is a phantom scroll.
-            guard resting else { return }
             if info.width > 0, info.width != headerWidth {
                 headerWidth = info.width
                 // The column changed width (rotation): the title starts over at rest.

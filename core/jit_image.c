@@ -1109,8 +1109,19 @@ int hv_jit_image_restore(HvMachine *m, HvCpu *cpu, const char *path, uint64_t fi
                     patched = 1;
                 }
                 if (may_patch && s.has_cond) {
+                    /* The conditional branch goes through the writable alias: hv_branch_retarget
+                       stores through the pointer, and on iOS r->base is the executable mapping
+                       (read-only), so a direct store there is a write permission fault inside the
+                       JIT region -- the 2027-01-01 log's previous run died at the text anchor's
+                       restore, right after "replayed at this boot's addresses", with
+                       "esr 9200004f (data abort, lower EL, write, DFSC f) far 0x13cba8d20" inside
+                       its 1 GB region (the pinned tier). Build the word in a local, then img_write. */
                     uint32_t *cond = r->base + g.hot_off + s.cond_at;
-                    if (hv_branch_retarget(cond, code - cond)) m->stats.chained_early++;
+                    uint32_t insn = *cond;
+                    if (hv_branch_retarget(&insn, code - cond)) {
+                        img_write(r, g.hot_off + s.cond_at, &insn, 4);
+                        m->stats.chained_early++;
+                    }
                 }
                 hv_slot_target_insert(m, tseg, hv_jit_seg_of(m, b->code), slot, patched);
             }
